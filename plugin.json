@@ -5,7 +5,13 @@
   "description": "Tracks exact daily and all-time Antigravity token usage (input, cache read, output) from local session transcripts with zero extra LLM token overhead.",
   "logo": "assets/logo.svg",
   "author": {
-    "name": "Furkan Can Türten"
+    "name": "Furkan Can Türten",
+    "url": "https://github.com/rhymesofrivia"
+  },
+  "homepage": "https://github.com/rhymesofrivia/antigravity-token-usage-tracker",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rhymesofrivia/antigravity-token-usage-tracker.git"
   },
   "suggestedPrompts": [
     "Show my all-time and daily Antigravity token usage",

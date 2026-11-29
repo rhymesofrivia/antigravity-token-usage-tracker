@@ -1,5 +1,8 @@
 # Antigravity Token Usage Tracker
 
+[![CI](https://github.com/rhymesofrivia/antigravity-token-usage-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/rhymesofrivia/antigravity-token-usage-tracker/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A zero-dependency, privacy-preserving plugin and CLI tool for **Google Antigravity** (Desktop App, IDE, and `agy` CLI) that reports exact daily and all-time `input_tokens`, `cache_read_tokens`, and `output_tokens` directly from your local session transcripts — with **zero extra LLM token usage** when run from your terminal.
 
 Works out of the box on **macOS**, **Linux**, and **Windows** (Python 3.8+, standard library only).
@@ -42,13 +45,13 @@ Date       | Conv | Turn |      Input |    Output |    CacheRead |  NewTok(I+O)
 One-line install:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/rhymesofrivia/antigravity-token-usage-tracker/main/install.sh | bash
 ```
 
 Or clone and install locally:
 
 ```bash
-git clone https://github.com/YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker.git
+git clone https://github.com/rhymesofrivia/antigravity-token-usage-tracker.git
 cd antigravity-token-usage-tracker
 ./install.sh
 ```
@@ -58,13 +61,13 @@ cd antigravity-token-usage-tracker
 One-line install:
 
 ```powershell
-irm https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/rhymesofrivia/antigravity-token-usage-tracker/main/install.ps1 | iex
 ```
 
 Or clone and install locally:
 
 ```powershell
-git clone https://github.com/YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker.git
+git clone https://github.com/rhymesofrivia/antigravity-token-usage-tracker.git
 cd antigravity-token-usage-tracker
 .\install.ps1
 ```

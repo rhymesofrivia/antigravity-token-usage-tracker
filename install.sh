@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_SLUG="${AGY_TOKENS_REPO:-YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker}"
+REPO_SLUG="${AGY_TOKENS_REPO:-rhymesofrivia/antigravity-token-usage-tracker}"
 BRANCH="${AGY_TOKENS_BRANCH:-main}"
 PLUGIN_DIR="$HOME/.gemini/config/plugins/token-usage-tracker"
 BIN_DIR="${AGY_TOKENS_BIN_DIR:-$HOME/.local/bin}"

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$RepoSlug = $(if ($env:AGY_TOKENS_REPO) { $env:AGY_TOKENS_REPO } else { "YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker" }),
+    [string]$RepoSlug = $(if ($env:AGY_TOKENS_REPO) { $env:AGY_TOKENS_REPO } else { "rhymesofrivia/antigravity-token-usage-tracker" }),
     [string]$Branch = $(if ($env:AGY_TOKENS_BRANCH) { $env:AGY_TOKENS_BRANCH } else { "main" })
 )
 
