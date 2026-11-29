@@ -1,0 +1,15 @@
+{
+  "name": "token-usage-tracker",
+  "displayName": "Antigravity Token Usage Tracker",
+  "version": "1.1.0",
+  "description": "Tracks exact daily and all-time Antigravity token usage (input, cache read, output) from local session transcripts with zero extra LLM token overhead.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Furkan Can Türten"
+  },
+  "suggestedPrompts": [
+    "Show my all-time and daily Antigravity token usage",
+    "Show my token usage for the last 30 days and current quota",
+    "Export my daily token usage report as JSON"
+  ]
+}

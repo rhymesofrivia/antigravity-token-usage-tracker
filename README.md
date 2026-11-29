@@ -1,0 +1,117 @@
+# Antigravity Token Usage Tracker
+
+A zero-dependency, privacy-preserving plugin and CLI tool for **Google Antigravity** (Desktop App, IDE, and `agy` CLI) that reports exact daily and all-time `input_tokens`, `cache_read_tokens`, and `output_tokens` directly from your local session transcripts — with **zero extra LLM token usage** when run from your terminal.
+
+Works out of the box on **macOS**, **Linux**, and **Windows** (Python 3.8+, standard library only).
+
+## Features
+
+- **Exact Local Accounting:** Parses `transcript_full.jsonl` (and falls back to `transcript.jsonl`) across `antigravity`, `antigravity-cli`, and `antigravity-ide`.
+- **Fast Incremental Cache:** Caches parsed daily summaries by `(mtime_ns, size)` in `~/.gemini/config/plugin_data/token-usage-tracker/cache.json`.
+- **Zero-Token Terminal Command (`agy-tokens`):** Run reports anytime without spending LLM tokens.
+- **Live Quota Integration (`--quota`):** Optionally queries `agy --print /usage --output-format json` for remaining weekly and 5-hour quota buckets.
+- **Antigravity Slash Command (`/token-usage`):** Includes a cross-platform `SKILL.md` so you can also ask the agent directly inside Antigravity.
+- **Machine-Readable JSON (`--json`):** Pipe daily or all-time metrics into dashboards or scripts.
+
+## Example Output
+
+```text
+=== ANTIGRAVITY TOKEN USAGE (ALL-TIME & DAILY) ===
+Span          : 2026-09-07 -> 2026-11-29
+Conversations : 193 total (121 with exact token logs, 72 legacy without token fields)
+Activity      : 1,652 user prompts | 11,689 model turns
+New Tokens    : 124,526,834 (Input: 118,727,975 + Output: 5,798,859)
+Cache Read    : 774,761,903 (86.7% of total input context)
+Total Context : 899,288,737
+
+--- By Surface ---
+  app  | convs: 188 | turns: 11319 | new:  124,512,052 | cache:   774,761,903
+  cli  | convs:   5 | turns:  370 | new:       14,782 | cache:             0
+
+--- Daily Breakdown (14 days shown) ---
+Date       | Conv | Turn |      Input |    Output |    CacheRead |  NewTok(I+O)
+-------------------------------------------------------------------------------
+2026-11-29 |    5 |  111 |  6,098,410 |   163,858 |   19,274,619 |    6,262,268
+...
+```
+
+## Installation
+
+### macOS & Linux
+
+One-line install:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker/main/install.sh | bash
+```
+
+Or clone and install locally:
+
+```bash
+git clone https://github.com/YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker.git
+cd antigravity-token-usage-tracker
+./install.sh
+```
+
+### Windows (PowerShell)
+
+One-line install:
+
+```powershell
+irm https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker/main/install.ps1 | iex
+```
+
+Or clone and install locally:
+
+```powershell
+git clone https://github.com/YOUR_GITHUB_USERNAME/antigravity-token-usage-tracker.git
+cd antigravity-token-usage-tracker
+.\install.ps1
+```
+
+Both installers:
+1. Copy the Antigravity plugin into `~/.gemini/config/plugins/token-usage-tracker`
+2. Install the `agy-tokens` terminal command (`~/.local/bin/agy-tokens` on macOS/Linux; `%LOCALAPPDATA%\agy\bin\agy-tokens.cmd` or `%USERPROFILE%\.local\bin\agy-tokens.cmd` on Windows)
+
+## Usage
+
+### Terminal (0 LLM Tokens)
+
+```text
+agy-tokens                   # Last 14 days + all-time summary
+agy-tokens --all             # Full all-time daily breakdown
+agy-tokens --days 30         # Last 30 days
+agy-tokens --quota           # Include live remaining quota via `agy /usage`
+agy-tokens --surface app     # Filter by surface: app, cli, or ide
+agy-tokens --refresh         # Bypass cache and re-scan all transcripts
+agy-tokens --json            # Machine-readable JSON output
+```
+
+### Inside Antigravity
+
+Invoke the skill directly with `/token-usage`, or ask:
+- *"Show my all-time and daily Antigravity token usage"*
+- *"Show my token usage for the last 30 days and current quota"*
+- *"Export my daily token usage report as JSON"*
+
+## Privacy & Data Storage
+
+- **100% local:** Reads only transcript files already stored on your disk under `~/.gemini/*/brain/`.
+- **No network calls** (unless you pass `--quota`, which invokes your local `agy` CLI).
+- **Isolated cache:** Parsed summaries are saved to `~/.gemini/config/plugin_data/token-usage-tracker/cache.json` (never inside the plugin folder).
+- **Custom location:** Set `ANTIGRAVITY_GEMINI_DIR` to point the script at a non-default `.gemini` directory.
+
+## Uninstall
+
+- **macOS / Linux:** `./uninstall.sh` (add `--purge-cache` to also remove cached summaries)
+- **Windows:** `.\uninstall.ps1` (add `-PurgeCache` to also remove cached summaries)
+
+## Development & Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## License
+
+[MIT](LICENSE)
