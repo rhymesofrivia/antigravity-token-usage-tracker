@@ -1,7 +1,7 @@
 {
   "name": "token-usage-tracker",
   "displayName": "Antigravity Token Usage Tracker",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Tracks exact daily and all-time Antigravity token usage, per-model breakdowns, cache savings, activity metrics, and live quota pace locally with zero extra LLM token overhead.",
   "logo": "assets/logo.svg",
   "author": {

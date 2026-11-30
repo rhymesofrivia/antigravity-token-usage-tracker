@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.5.0] - 2026-11-30
+
+### Added
+- **Visual TUI Dashboard (`Overview`):** Upgraded the interactive TUI with a 2×3 rounded KPI card grid (`Sessions`, `Prompts / Turns`, `Total Tokens`, `Active Days` & streak, `Peak Hour`, `Favorite Model`), a 26-week cyan/blue activity heatmap calendar, horizontal share/cost/quota progress bars across `Models`, `Cost`, and `Quota` tabs, and a contextual comparison tagline.
+- **`↑` / `↓` Live Period Filtering Across All Tabs:** Pressing `↓` / `↑` (or `d`) in the TUI now switches periods in exact order **`Today` → `All` → `7d` → `14d` → `30d`** and filters every tab (`Overview`, `Models`, `Cost`, `Top`, `Activity`) while keeping the exact `Span: YYYY-MM-DD -> YYYY-MM-DD` visible in the header.
+- **Cost Span & Unpriced Token Visibility:** `estimate_costs` and `agy-tokens cost` now display `Priced Span` (first and last dates of named-model logs) and the new-token count of any unpriced/legacy models.
+- **Hourly & Streak Analytics:** `collect_usage` (`CACHE_VERSION = 4`) now computes `active_days`, `current_streak_days`, `longest_streak_days`, `peak_hour`, `peak_hour_label`, and `favorite_model`.
+
 ## [1.4.0] - 2026-11-30
 
 ### Added

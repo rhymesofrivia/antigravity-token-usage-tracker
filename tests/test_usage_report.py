@@ -350,7 +350,7 @@ class UsageReportTests(unittest.TestCase):
         self.assertEqual(epoch_dt.year, 1970)
         self.assertEqual(usage_report.parse_local_date("2026-11-29T10:00:00.123456789Z")[:4], "2026")
 
-    def test_v2_cache_is_invalidated_and_rebuilt_as_v3(self) -> None:
+    def test_v3_cache_is_invalidated_and_rebuilt_as_v4(self) -> None:
         log = (
             self.gemini_dir
             / "antigravity"
@@ -375,8 +375,8 @@ class UsageReportTests(unittest.TestCase):
         cache_path = usage_report.get_cache_path(self.gemini_dir)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         st = log.stat()
-        stale_v2 = {
-            "version": 2,
+        stale_v3 = {
+            "version": 3,
             "files": {
                 str(log): {
                     "mtime_ns": st.st_mtime_ns,
@@ -386,18 +386,18 @@ class UsageReportTests(unittest.TestCase):
                         "first_date": "2026-11-29",
                         "last_date": "2026-11-29",
                         "daily": {},
-                        "by_model": {},
                     },
                 }
             },
         }
-        cache_path.write_text(json.dumps(stale_v2), encoding="utf-8")
+        cache_path.write_text(json.dumps(stale_v3), encoding="utf-8")
 
         report = usage_report.collect_usage(self.gemini_dir)
         self.assertEqual(report["all_time"]["new_tokens"], 100)
         self.assertIn("gemini-4-neon-high", report["all_time"]["by_model"])
         rebuilt = json.loads(cache_path.read_text(encoding="utf-8"))
         self.assertEqual(rebuilt["version"], usage_report.CACHE_VERSION)
+        self.assertTrue(any(v.get("hours") for v in rebuilt["files"][str(log)]["parsed"]["daily"].values()))
 
     def test_since_until_filters_all_aggregates(self) -> None:
         log1 = (
@@ -885,7 +885,7 @@ class UsageReportTests(unittest.TestCase):
 
         # Test all 6 tabs render cleanly without ANSI escapes when use_color=False
         for idx, expected_marker in [
-            (0, "=== ANTIGRAVITY TOKEN USAGE"),
+            (0, "Activity Heatmap"),
             (1, "--- By Model ---"),
             (2, "--- Estimated API Equivalent Cost"),
             (3, "--- Top 1 Conversations ---"),
@@ -903,11 +903,41 @@ class UsageReportTests(unittest.TestCase):
                 surface_filter=None,
                 scroll_offset=0,
                 width=100,
-                height=24,
+                height=28,
                 use_color=False,
             )
             self.assertIn(expected_marker, frame)
+            self.assertIn("Period:", frame)
+            self.assertIn("Span:", frame)
             self.assertIn("[q] Quit", frame)
+            if idx == 0:
+                for kpi in ("Sessions", "Prompts / Turns", "Total Tokens", "Active Days", "Peak Hour", "Favorite Model"):
+                    self.assertIn(kpi, frame)
+                for pill in ("Today", "All", "7d", "14d", "30d"):
+                    self.assertIn(pill, frame)
+
+        # Colored frame must preserve ANSI reset cleanly on truncation
+        colored_frame = usage_report.render_tui_screen(
+            tab_index=0,
+            report=report,
+            cost_estimate=cost,
+            quota_analytics=q_analytics,
+            quota_error=None,
+            quota_loaded=True,
+            days_limit=1,
+            surface_filter=None,
+            scroll_offset=0,
+            width=80,
+            height=28,
+            use_color=True,
+            period_label="Today",
+            heatmap_daily=report["daily"],
+        )
+        self.assertIn("Activity Heatmap", colored_frame)
+        self.assertLessEqual(
+            max(usage_report._visible_len(ln) for ln in colored_frame.split("\n")),
+            80,
+        )
 
         # Lazy quota state before load
         loading_frame = usage_report.render_tui_screen(
@@ -942,6 +972,100 @@ class UsageReportTests(unittest.TestCase):
             use_color=False,
         )
         self.assertIn("Lines 11-", scrolled_frame)
+
+    def test_peak_hour_active_days_streaks_and_favorite_model(self) -> None:
+        log = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-streak" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_jsonl(
+            log,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-20T18:00:00Z",
+                    "model": "gemini-4-carbon-medium",
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-28T18:30:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 500,
+                    "output_tokens": 50,
+                },
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-11-29T18:45:00Z",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-29T18:46:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 500,
+                    "output_tokens": 50,
+                },
+            ],
+        )
+        report = usage_report.collect_usage(self.gemini_dir)
+        at = report["all_time"]
+        self.assertEqual(at["active_days"], 3)
+        self.assertEqual(at["longest_streak_days"], 2)
+        self.assertEqual(at["favorite_model"], "gemini-4-neon-high")
+        expected_hour = usage_report.parse_iso_local("2026-11-29T18:45:00Z").hour
+        self.assertEqual(at["peak_hour"], expected_hour)
+        self.assertEqual(at["peak_hour_label"], f"{expected_hour:02d}:00")
+
+        cur, longest = usage_report._compute_streaks(
+            ["2026-11-25", "2026-11-28", "2026-11-29", "2026-11-30"],
+            today=datetime(2026, 11, 30, 12, 0),
+        )
+        self.assertEqual((cur, longest), (3, 3))
+
+    def test_cost_estimate_reports_priced_span_and_unpriced_tokens(self) -> None:
+        log = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-cspan" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_jsonl(
+            log,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-10-05T10:00:00Z",
+                    "input_tokens": 500_000,
+                    "output_tokens": 50_000,
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-22T10:00:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1_000_000,
+                    "output_tokens": 100_000,
+                },
+            ],
+        )
+        report = usage_report.collect_usage(self.gemini_dir)
+        table, src = usage_report.load_pricing_table(self.gemini_dir)
+        est = usage_report.estimate_costs(report["all_time"]["by_model"], table, src)
+        self.assertEqual(est["priced_first_date"], "2026-11-22")
+        self.assertEqual(est["priced_last_date"], "2026-11-22")
+        self.assertEqual(est["unpriced_new_tokens"], 550_000)
+
+        rendered = "\n".join(usage_report._render_cost_lines(est))
+        self.assertIn("Priced Span    : 2026-11-22 -> 2026-11-22", rendered)
+        self.assertIn("550.0K new tokens", rendered)
+
+    def test_tui_periods_order_and_span_resolution(self) -> None:
+        self.assertEqual(
+            [lbl for lbl, _ in usage_report.TUI_PERIODS],
+            ["Today", "All", "7d", "14d", "30d"],
+        )
+        ref = datetime(2026, 11, 30, 15, 0)
+        self.assertEqual(usage_report._period_to_since_until(1, today=ref), ("2026-11-30", "2026-11-30"))
+        self.assertEqual(usage_report._period_to_since_until(0, today=ref), (None, None))
+        self.assertEqual(usage_report._period_to_since_until(7, today=ref), ("2026-11-24", "2026-11-30"))
+        self.assertEqual(usage_report._period_to_since_until(14, today=ref), ("2026-11-17", "2026-11-30"))
+        self.assertEqual(usage_report._period_to_since_until(30, today=ref), ("2026-11-01", "2026-11-30"))
 
 
 class _CaptureIO:

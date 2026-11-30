@@ -50,5 +50,7 @@ approximate API-equivalent cost estimates, and live quota pace/ETA.
 
 2. Present the summary, requested breakdowns, and live quota pace concisely.
    Remind the user that running `agy-tokens` directly in a terminal opens the
-   interactive tabbed TUI (or `agy-tokens cost`, `models`, `quota`, `top`,
-   `activity` for instant single-view reports) with **zero LLM token usage**.
+   visual interactive dashboard (`←`/`→` for tabs, `↑`/`↓` to switch periods
+   `Today` → `All` → `7d` → `14d` → `30d`, or `agy-tokens cost`, `models`,
+   `quota`, `top`, `activity` for instant single-view reports) with **zero LLM
+   token usage**.

@@ -12,7 +12,7 @@ Works out of the box on **macOS**, **Linux**, and **Windows** (Python 3.8+, stan
 
 ## Features
 
-- **Interactive Tabbed TUI (`agy-tokens`):** Run `agy-tokens` in any terminal to browse 6 tabs (`[1] Overview`, `[2] Models`, `[3] Cost`, `[4] Top`, `[5] Activity`, `[6] Quota`) with single-key navigation, scroll, day-window cycling (`d`), surface cycling (`s`), and instant refresh (`r`).
+- **Interactive Visual TUI Dashboard (`agy-tokens`):** Run `agy-tokens` in any terminal for a Claude Code `/stats`-inspired dashboard with 2×3 KPI cards (`Sessions`, `Prompts / Turns`, `Total Tokens`, `Active Days` & streak, `Peak Hour`, `Favorite Model`), a 26-week activity heatmap, horizontal bar charts, live quota progress bars, and `↑`/`↓` period filtering (`Today` → `All` → `7d` → `14d` → `30d`) across all tabs.
 - **Quick Focused Views & Combinable Short Flags:** Run `agy-tokens cost`, `models`, `quota`, `top`, `activity`, `daily`, or `full` (plus aliases `m`, `c`, `q`, `t`, `act`, `all`) or combine short flags like `agy-tokens -mcq`.
 - **Exact & Fast Local Accounting:** Prefers compact `transcript.jsonl` (falling back to `transcript_full.jsonl`) across `antigravity`, `antigravity-cli`, and `antigravity-ide` for noticeably faster cold scans with identical token counts.
 - **Per-Model Breakdown (`--by-model`):** See conversation counts, turns, input, output, and cache-read tokens broken down by model (and included automatically in `--json` output).
@@ -115,10 +115,10 @@ agy-tokens
 ```
 
 Navigate with single keys:
-- `1`-`6`, `←`/`→`, or `Tab` — Switch tabs (`Overview`, `Models`, `Cost`, `Top`, `Activity`, `Quota`)
-- `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn` — Scroll long tables
-- `d` — Cycle day window (`7d` -> `14d` -> `30d` -> `All`)
-- `s` — Cycle surface (`all` -> `app` -> `cli` -> `ide`)
+- `←` / `→`, `1`–`6`, or `Tab` — Switch tabs (`Overview`, `Models`, `Cost`, `Top`, `Activity`, `Quota`)
+- `↑` / `↓` (or `d`) — Switch period across **all** tabs (`Today` → `All` → `7d` → `14d` → `30d`) with live `Span` display
+- `j` / `k` or `PgUp` / `PgDn` — Scroll long tables
+- `s` — Cycle surface (`all` → `app` → `cli` → `ide`)
 - `r` — Refresh transcripts (or re-fetch live quota on Tab 6)
 - `q` / `Esc` — Quit
 

@@ -26,10 +26,18 @@ import subprocess
 import sys
 from typing import Any
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 SURFACES = ("app", "cli", "ide")
+TUI_PERIODS: tuple[tuple[str, int], ...] = (
+    ("Today", 1),
+    ("All", 0),
+    ("7d", 7),
+    ("14d", 14),
+    ("30d", 30),
+)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 COMMAND_ALIASES: dict[str, str] = {
     "summary": "summary",
     "daily": "daily",
@@ -212,6 +220,7 @@ def _empty_day_bucket() -> dict[str, Any]:
         "tool_calls_total": 0,
         "errors": 0,
         "tools": {},
+        "hours": {},
         "by_model": {},
     }
 
@@ -235,7 +244,15 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
             if not isinstance(entry, dict):
                 continue
 
-            day = parse_local_date(entry.get("created_at"))
+            raw_ts = entry.get("created_at")
+            dt = parse_iso_local(raw_ts)
+            if dt is not None:
+                day = dt.strftime("%Y-%m-%d")
+                hour_key: str | None = str(dt.hour)
+            else:
+                day = parse_local_date(raw_ts)
+                hour_key = None
+
             if day != "unknown":
                 if first_date is None or day < first_date:
                     first_date = day
@@ -279,7 +296,12 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
                 k in entry
                 for k in ("input_tokens", "output_tokens", "cache_read_tokens")
             )
-            if has_tok or step_type == "PLANNER_RESPONSE":
+            is_turn = has_tok or step_type == "PLANNER_RESPONSE"
+            if hour_key is not None and (is_turn or step_type == "USER_INPUT"):
+                hours_map: dict[str, int] = bucket["hours"]
+                hours_map[hour_key] = hours_map.get(hour_key, 0) + 1
+
+            if is_turn:
                 bucket["turns"] += 1
                 raw_model = entry.get("model")
                 model_name = (
@@ -377,6 +399,46 @@ def _pick_top_model(conv_models: dict[str, dict[str, int]]) -> str:
     return best[0]
 
 
+def _compute_streaks(
+    active_dates: list[str],
+    today: datetime | None = None,
+) -> tuple[int, int]:
+    """Return (current_streak_days, longest_streak_days) from YYYY-MM-DD strings."""
+    parsed_dates = []
+    for ds in active_dates:
+        if ds == "unknown":
+            continue
+        try:
+            parsed_dates.append(datetime.strptime(ds, "%Y-%m-%d").date())
+        except ValueError:
+            continue
+    if not parsed_dates:
+        return 0, 0
+    unique_dates = sorted(set(parsed_dates))
+
+    longest = 1
+    run = 1
+    for i in range(1, len(unique_dates)):
+        if (unique_dates[i] - unique_dates[i - 1]).days == 1:
+            run += 1
+            if run > longest:
+                longest = run
+        else:
+            run = 1
+
+    today_d = (today if today is not None else datetime.now()).date()
+    if (today_d - unique_dates[-1]).days > 1:
+        return 0, longest
+
+    current = 1
+    for i in range(len(unique_dates) - 1, 0, -1):
+        if (unique_dates[i] - unique_dates[i - 1]).days == 1:
+            current += 1
+        else:
+            break
+    return current, longest
+
+
 def collect_usage(
     gemini_dir: Path,
     refresh: bool = False,
@@ -434,6 +496,8 @@ def collect_usage(
                 "input_tokens": 0,
                 "cache_read_tokens": 0,
                 "output_tokens": 0,
+                "first_date": None,
+                "last_date": None,
             }
         ),
     }
@@ -442,6 +506,7 @@ def collect_usage(
     tool_calls_total = 0
     errors_total = 0
     tools_counter: dict[str, int] = defaultdict(int)
+    hours_totals: dict[int, int] = defaultdict(int)
     conv_summaries: list[dict[str, Any]] = []
 
     date_filtered = since is not None or until is not None
@@ -488,7 +553,7 @@ def collect_usage(
         conv_inp = 0
         conv_cache = 0
         conv_out = 0
-        conv_models: dict[str, dict[str, int]] = {}
+        conv_models: dict[str, dict[str, Any]] = {}
 
         for day, vals in matched_days:
             if vals.get("has_exact_tokens"):
@@ -525,6 +590,11 @@ def collect_usage(
             errors_total += vals.get("errors", 0)
             for tname, tcount in vals.get("tools", {}).items():
                 tools_counter[tname] += tcount
+            for h_str, h_cnt in vals.get("hours", {}).items():
+                try:
+                    hours_totals[int(h_str)] += h_cnt
+                except ValueError:
+                    pass
 
             for mname, mvals in vals.get("by_model", {}).items():
                 cm = conv_models.get(mname)
@@ -534,12 +604,19 @@ def collect_usage(
                         "input_tokens": 0,
                         "cache_read_tokens": 0,
                         "output_tokens": 0,
+                        "first_date": None,
+                        "last_date": None,
                     }
                     conv_models[mname] = cm
                 cm["turns"] += mvals["turns"]
                 cm["input_tokens"] += mvals["input_tokens"]
                 cm["cache_read_tokens"] += mvals["cache_read_tokens"]
                 cm["output_tokens"] += mvals["output_tokens"]
+                if day != "unknown":
+                    if cm["first_date"] is None or day < cm["first_date"]:
+                        cm["first_date"] = day
+                    if cm["last_date"] is None or day > cm["last_date"]:
+                        cm["last_date"] = day
 
         if not date_filtered and parsed.get("has_exact_tokens"):
             conv_has_exact = True
@@ -575,6 +652,12 @@ def collect_usage(
             mstat["input_tokens"] += cm["input_tokens"]
             mstat["cache_read_tokens"] += cm["cache_read_tokens"]
             mstat["output_tokens"] += cm["output_tokens"]
+            m_first = cm["first_date"]
+            m_last = cm["last_date"]
+            if m_first and (mstat["first_date"] is None or m_first < mstat["first_date"]):
+                mstat["first_date"] = m_first
+            if m_last and (mstat["last_date"] is None or m_last > mstat["last_date"]):
+                mstat["last_date"] = m_last
 
         conv_in_total = conv_inp + conv_cache
         conv_summaries.append(
@@ -601,11 +684,14 @@ def collect_usage(
         save_cache(cache_path, {"version": CACHE_VERSION, "files": updated_cache_files})
 
     daily_list = []
+    active_dates: list[str] = []
     for day in sorted(daily_totals.keys(), reverse=True):
         row = daily_totals[day]
         inp = row["input_tokens"]
         cache_r = row["cache_read_tokens"]
         out = row["output_tokens"]
+        if day != "unknown" and (row["turns"] > 0 or row["user_inputs"] > 0):
+            active_dates.append(day)
         daily_list.append(
             {
                 "date": day,
@@ -621,7 +707,7 @@ def collect_usage(
             }
         )
 
-    by_model_items: list[tuple[str, dict[str, int]]] = []
+    by_model_items: list[tuple[str, dict[str, Any]]] = []
     for model_name, mstat in all_time["by_model"].items():
         inp = mstat["input_tokens"]
         cache_r = mstat["cache_read_tokens"]
@@ -637,6 +723,8 @@ def collect_usage(
                     "output_tokens": out,
                     "new_tokens": inp + out,
                     "total_context_tokens": inp + cache_r + out,
+                    "first_date": mstat["first_date"],
+                    "last_date": mstat["last_date"],
                 },
             )
         )
@@ -662,6 +750,14 @@ def collect_usage(
 
     total_turns = all_time["turns"]
     sorted_tools = sorted(tools_counter.items(), key=lambda kv: (-kv[1], kv[0]))
+    current_streak, longest_streak = _compute_streaks(active_dates)
+    peak_hour = (
+        min(hours_totals.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+        if hours_totals
+        else None
+    )
+    peak_hour_label = f"{peak_hour:02d}:00" if peak_hour is not None else "-"
+    favorite_model = by_model_items[0][0] if by_model_items else "-"
 
     all_time_out = {
         "conversations_total": all_time["conversations_total"],
@@ -669,6 +765,12 @@ def collect_usage(
         "conversations_legacy_no_tokens": all_time["conversations_legacy_no_tokens"],
         "first_date": all_time["first_date"],
         "last_date": all_time["last_date"],
+        "active_days": len(active_dates),
+        "current_streak_days": current_streak,
+        "longest_streak_days": longest_streak,
+        "peak_hour": peak_hour,
+        "peak_hour_label": peak_hour_label,
+        "favorite_model": favorite_model,
         "user_inputs": all_time["user_inputs"],
         "turns": total_turns,
         "input_tokens": all_time["input_tokens"],
@@ -913,7 +1015,7 @@ def lookup_model_pricing(
 
 
 def estimate_costs(
-    by_model: dict[str, dict[str, int]],
+    by_model: dict[str, dict[str, Any]],
     pricing_table: dict[str, dict[str, float]],
     source_label: str,
 ) -> dict[str, Any]:
@@ -922,15 +1024,28 @@ def estimate_costs(
     unpriced_models: list[str] = []
     total_actual = 0.0
     total_no_cache = 0.0
+    priced_first_date: str | None = None
+    priced_last_date: str | None = None
+    unpriced_new_tokens = 0
+    unpriced_cache_read_tokens = 0
 
     for model_name, mdata in by_model.items():
         rates = lookup_model_pricing(model_name, pricing_table)
-        if rates is None:
-            unpriced_models.append(model_name)
-            continue
         inp = mdata["input_tokens"]
         cache_r = mdata["cache_read_tokens"]
         out = mdata["output_tokens"]
+        if rates is None:
+            unpriced_models.append(model_name)
+            unpriced_new_tokens += inp + out
+            unpriced_cache_read_tokens += cache_r
+            continue
+
+        mf = mdata.get("first_date")
+        ml = mdata.get("last_date")
+        if mf and (priced_first_date is None or mf < priced_first_date):
+            priced_first_date = mf
+        if ml and (priced_last_date is None or ml > priced_last_date):
+            priced_last_date = ml
 
         actual_usd = (
             inp * rates["input"]
@@ -961,12 +1076,16 @@ def estimate_costs(
     return {
         "pricing_source": source_label,
         "disclaimer": "Estimated API equivalent (approximate USD based on local rate table).",
+        "priced_first_date": priced_first_date,
+        "priced_last_date": priced_last_date,
         "actual_usd": round(total_actual, 4),
         "without_cache_usd": round(total_no_cache, 4),
         "cache_savings_usd": round(total_savings, 4),
         "cache_savings_pct": round(savings_pct, 1),
         "models": priced_rows,
         "unpriced_models": unpriced_models,
+        "unpriced_new_tokens": unpriced_new_tokens,
+        "unpriced_cache_read_tokens": unpriced_cache_read_tokens,
     }
 
 
@@ -975,9 +1094,57 @@ def fmt_int(n: int) -> str:
     return f"{n:,}"
 
 
+def fmt_compact(n: int) -> str:
+    """Format an integer compactly (e.g. 127.4M, 4.8K, 512)."""
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.1f}B"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 10_000:
+        return f"{n / 1_000:.1f}K"
+    return f"{n:,}"
+
+
 def fmt_usd(amount: float) -> str:
     """Format a USD dollar figure cleanly."""
     return f"${amount:,.2f}"
+
+
+def _visible_len(text: str) -> int:
+    """Return printable width ignoring ANSI CSI escape sequences."""
+    return len(_ANSI_RE.sub("", text))
+
+
+def _truncate_ansi(text: str, max_width: int) -> str:
+    """Truncate text to at most max_width visible characters while preserving ANSI codes."""
+    if max_width <= 0:
+        return ""
+    out: list[str] = []
+    vis = 0
+    i = 0
+    has_ansi = False
+    while i < len(text):
+        m = _ANSI_RE.match(text, i)
+        if m:
+            out.append(m.group(0))
+            has_ansi = True
+            i = m.end()
+            continue
+        if vis >= max_width:
+            if has_ansi:
+                out.append("\x1b[0m")
+            break
+        out.append(text[i])
+        vis += 1
+        i += 1
+    return "".join(out)
+
+
+def _pad_right_ansi(text: str, width: int) -> str:
+    """Truncate/pad ANSI-formatted text to an exact visible width."""
+    clipped = _truncate_ansi(text, width)
+    pad = max(0, width - _visible_len(clipped))
+    return clipped + (" " * pad)
 
 
 def filter_daily_rows(
@@ -1279,24 +1446,50 @@ def _render_surface_lines(report: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _render_model_lines(report: dict[str, Any]) -> list[str]:
+def _render_bar(
+    fraction: float,
+    bar_width: int,
+    use_color: bool,
+    fill_ansi: str = "\x1b[38;5;39m",
+) -> str:
+    """Render a compact horizontal progress/share bar."""
+    clamped = min(1.0, max(0.0, fraction))
+    filled = max(0, min(bar_width, int(round(clamped * bar_width))))
+    empty = bar_width - filled
+    if use_color:
+        return f"{fill_ansi}{'█' * filled}\x1b[38;5;238m{'░' * empty}\x1b[0m"
+    return f"{'#' * filled}{'-' * empty}"
+
+
+def _render_model_lines(
+    report: dict[str, Any],
+    use_color: bool = False,
+    show_bars: bool = False,
+) -> list[str]:
     """Build lines for the By Model table."""
     by_model = report["all_time"].get("by_model") or {}
     if not by_model:
         return ["--- By Model ---", "  No model usage recorded for this selection."]
-    model_w = max(12, min(36, max(len(m) for m in by_model)))
+    model_w = max(12, min(32, max(len(m) for m in by_model)))
+    total_new = max(1, report["all_time"]["new_tokens"])
+    bar_col = " | Share" if show_bars else ""
     m_header = (
         f"{'Model':<{model_w}} | {'Conv':>4} | {'Turn':>5} | "
-        f"{'Input':>11} | {'Output':>9} | {'CacheRead':>12} | {'NewTok(I+O)':>12}"
+        f"{'Input':>11} | {'Output':>9} | {'CacheRead':>12} | {'NewTok(I+O)':>12}{bar_col}"
     )
-    lines = ["--- By Model ---", m_header, "-" * len(m_header)]
+    lines = ["--- By Model ---", m_header, "-" * (len(m_header) + (11 if show_bars else 0))]
     for mname, mdata in by_model.items():
         label = mname if len(mname) <= model_w else mname[: model_w - 3] + "..."
-        lines.append(
+        row = (
             f"{label:<{model_w}} | {mdata['conversations']:>4} | {mdata['turns']:>5} | "
             f"{fmt_int(mdata['input_tokens']):>11} | {fmt_int(mdata['output_tokens']):>9} | "
             f"{fmt_int(mdata['cache_read_tokens']):>12} | {fmt_int(mdata['new_tokens']):>12}"
         )
+        if show_bars:
+            frac = mdata["new_tokens"] / total_new
+            bar = _render_bar(frac, 10, use_color)
+            row += f" | {bar} {frac * 100.0:4.1f}%"
+        lines.append(row)
     return lines
 
 
@@ -1351,7 +1544,11 @@ def _render_activity_lines(report: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _render_cost_lines(cost_estimate: dict[str, Any] | None) -> list[str]:
+def _render_cost_lines(
+    cost_estimate: dict[str, Any] | None,
+    use_color: bool = False,
+    show_bars: bool = False,
+) -> list[str]:
     """Build lines for the Estimated API Equivalent Cost section."""
     if cost_estimate is None:
         return ["--- Estimated API Equivalent Cost (approximate) ---", "  Cost data unavailable."]
@@ -1359,26 +1556,42 @@ def _render_cost_lines(cost_estimate: dict[str, Any] | None) -> list[str]:
         "--- Estimated API Equivalent Cost (approximate) ---",
         f"  Note           : {cost_estimate['disclaimer']}",
         f"  Pricing Source : {cost_estimate['pricing_source']}",
-        f"  Estimated Cost : {fmt_usd(cost_estimate['actual_usd'])}",
-        f"  Without Cache  : {fmt_usd(cost_estimate['without_cache_usd'])}",
-        (
-            f"  Cache Savings  : {fmt_usd(cost_estimate['cache_savings_usd'])} "
-            f"({cost_estimate['cache_savings_pct']:.1f}%)"
-        ),
     ]
+    if cost_estimate.get("priced_first_date"):
+        lines.append(
+            f"  Priced Span    : {cost_estimate['priced_first_date']} -> {cost_estimate['priced_last_date']}"
+        )
+    lines.extend(
+        [
+            f"  Estimated Cost : {fmt_usd(cost_estimate['actual_usd'])}",
+            f"  Without Cache  : {fmt_usd(cost_estimate['without_cache_usd'])}",
+            (
+                f"  Cache Savings  : {fmt_usd(cost_estimate['cache_savings_usd'])} "
+                f"({cost_estimate['cache_savings_pct']:.1f}%)"
+            ),
+        ]
+    )
     if cost_estimate["models"]:
         c_w = max(12, min(32, max(len(m["model"]) for m in cost_estimate["models"])))
-        c_header = f"  {'Model':<{c_w}} | {'EstCost':>9} | {'NoCache':>9} | {'Saved':>9}"
+        max_cost = max(0.0001, max(m["actual_usd"] for m in cost_estimate["models"]))
+        bar_col = " | Share" if show_bars else ""
+        c_header = f"  {'Model':<{c_w}} | {'EstCost':>9} | {'NoCache':>9} | {'Saved':>9}{bar_col}"
         lines.append(c_header)
-        lines.append("  " + "-" * (len(c_header) - 2))
+        lines.append("  " + "-" * (len(c_header) - 2 + (10 if show_bars else 0)))
         for m in cost_estimate["models"]:
             mlbl = m["model"] if len(m["model"]) <= c_w else m["model"][: c_w - 3] + "..."
-            lines.append(
+            row = (
                 f"  {mlbl:<{c_w}} | {fmt_usd(m['actual_usd']):>9} | "
                 f"{fmt_usd(m['without_cache_usd']):>9} | {fmt_usd(m['cache_savings_usd']):>9}"
             )
+            if show_bars:
+                bar = _render_bar(m["actual_usd"] / max_cost, 12, use_color, fill_ansi="\x1b[38;5;220m")
+                row += f" | {bar}"
+            lines.append(row)
     if cost_estimate["unpriced_models"]:
-        lines.append(f"  Unpriced       : {', '.join(cost_estimate['unpriced_models'])}")
+        unpriced_tok = cost_estimate.get("unpriced_new_tokens", 0)
+        tok_note = f" ({fmt_compact(unpriced_tok)} new tokens)" if unpriced_tok > 0 else ""
+        lines.append(f"  Unpriced       : {', '.join(cost_estimate['unpriced_models'])}{tok_note}")
     return lines
 
 
@@ -1415,17 +1628,36 @@ def _render_daily_lines(report: dict[str, Any], days_limit: int | None) -> list[
 def _render_quota_lines(
     quota_analytics: list[dict[str, Any]] | None,
     quota_error: str | None,
+    use_color: bool = False,
+    show_bars: bool = False,
 ) -> list[str]:
     """Build lines for the Live Quota Remaining section."""
     if quota_analytics:
         lines = ["--- Live Quota Remaining (via agy /usage) ---"]
         for q in quota_analytics:
+            rem_pct = q["remaining_pct"]
+            bar_str = ""
+            if show_bars:
+                if rem_pct <= 15.0:
+                    fill_ansi = "\x1b[38;5;196m"
+                elif rem_pct <= 45.0:
+                    fill_ansi = "\x1b[38;5;220m"
+                else:
+                    fill_ansi = "\x1b[38;5;42m"
+                bar_str = f"[{_render_bar(rem_pct / 100.0, 14, use_color, fill_ansi=fill_ansi)}] "
             lines.append(
                 f"  {q['group']:<21} | {q['bucket']:<26} | "
-                f"{q['remaining_pct']:5.1f}% left | resets {q['reset_display']}"
+                f"{bar_str}{rem_pct:5.1f}% left | resets {q['reset_display']}"
             )
             pace_line = _format_quota_pace_line(q)
             if pace_line:
+                if use_color:
+                    if q["status"] == "exhausted":
+                        pace_line = f"\x1b[38;5;196m{pace_line}\x1b[0m"
+                    elif q["status"] == "tight":
+                        pace_line = f"\x1b[38;5;220m{pace_line}\x1b[0m"
+                    elif q["status"] == "on_track":
+                        pace_line = f"\x1b[38;5;42m{pace_line}\x1b[0m"
                 lines.append(f"    {pace_line}")
         return lines
     if quota_error:
@@ -1587,6 +1819,186 @@ def _read_tui_key() -> str:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+def _period_to_since_until(
+    days_val: int,
+    today: datetime | None = None,
+) -> tuple[str | None, str | None]:
+    """Convert a TUI period days value (0=All, 1=Today, N=trailing N days) to inclusive bounds."""
+    if days_val <= 0:
+        return None, None
+    ref = today if today is not None else datetime.now()
+    today_str = ref.strftime("%Y-%m-%d")
+    if days_val == 1:
+        return today_str, today_str
+    since_str = (ref - timedelta(days=days_val - 1)).strftime("%Y-%m-%d")
+    return since_str, today_str
+
+
+def _render_kpi_cards(
+    report: dict[str, Any],
+    width: int,
+    use_color: bool,
+) -> list[str]:
+    """Render a 2x3 grid of rounded KPI summary cards inspired by Claude Code /stats."""
+    at = report["all_time"]
+    card_w = max(18, min(31, (width - 4) // 3))
+    inner_w = card_w - 4
+
+    c_border = "\x1b[38;5;240m" if use_color else ""
+    c_label = "\x1b[38;5;245m" if use_color else ""
+    c_val = "\x1b[1;97m" if use_color else ""
+    c_accent = "\x1b[1;36m" if use_color else ""
+    c_reset = "\x1b[0m" if use_color else ""
+
+    def clip(txt: str) -> str:
+        if len(txt) <= inner_w:
+            return txt.ljust(inner_w)
+        if inner_w <= 3:
+            return txt[:inner_w]
+        return txt[: inner_w - 3] + "..."
+
+    def make_card(label: str, value: str, highlight: bool = False) -> list[str]:
+        val_color = c_accent if highlight else c_val
+        top = f"{c_border}╭{'─' * (card_w - 2)}╮{c_reset}"
+        row1 = f"{c_border}│{c_reset} {c_label}{clip(label)}{c_reset} {c_border}│{c_reset}"
+        row2 = f"{c_border}│{c_reset} {val_color}{clip(value)}{c_reset} {c_border}│{c_reset}"
+        bot = f"{c_border}╰{'─' * (card_w - 2)}╯{c_reset}"
+        return [top, row1, row2, bot]
+
+    cards = [
+        make_card("Sessions", f"{fmt_int(at['conversations_total'])} ({at['conversations_with_exact_tokens']} exact)"),
+        make_card("Prompts / Turns", f"{fmt_int(at['user_inputs'])} / {fmt_int(at['turns'])}"),
+        make_card(
+            "Total Tokens",
+            f"{fmt_compact(at['total_context_tokens'])} ({fmt_compact(at['new_tokens'])} new)",
+            highlight=True,
+        ),
+        make_card("Active Days", f"{at.get('active_days', 0)}d (streak {at.get('current_streak_days', 0)}d)"),
+        make_card("Peak Hour", at.get("peak_hour_label", "-")),
+        make_card("Favorite Model", at.get("favorite_model", "-"), highlight=True),
+    ]
+
+    out_lines: list[str] = []
+    for row_cards in (cards[:3], cards[3:]):
+        for line_idx in range(4):
+            out_lines.append(" ".join(card[line_idx] for card in row_cards))
+    return out_lines
+
+
+def _render_heatmap_lines(
+    heatmap_daily: list[dict[str, Any]],
+    width: int,
+    use_color: bool,
+    today: datetime | None = None,
+) -> list[str]:
+    """Render a multi-week GitHub-style daily token activity heatmap."""
+    ref_date = (today if today is not None else datetime.now()).date()
+    num_weeks = max(8, min(26, (width - 10) // 2))
+    this_monday = ref_date - timedelta(days=ref_date.weekday())
+    grid_start = this_monday - timedelta(weeks=num_weeks - 1)
+
+    day_map = {d["date"]: d for d in heatmap_daily if d.get("date") != "unknown"}
+    nonzero_vals = sorted(
+        d["new_tokens"]
+        for d in day_map.values()
+        if d.get("new_tokens", 0) > 0
+    )
+    if len(nonzero_vals) >= 4:
+        q1 = nonzero_vals[len(nonzero_vals) // 4]
+        q2 = nonzero_vals[len(nonzero_vals) // 2]
+        q3 = nonzero_vals[(len(nonzero_vals) * 3) // 4]
+    elif nonzero_vals:
+        mx = nonzero_vals[-1]
+        q1, q2, q3 = max(1, mx // 4), max(1, mx // 2), max(1, (mx * 3) // 4)
+    else:
+        q1 = q2 = q3 = 1
+
+    def cell_level(cell_date_str: str, is_future: bool) -> int:
+        if is_future:
+            return 0
+        row = day_map.get(cell_date_str)
+        if not row:
+            return 0
+        tok = row.get("new_tokens", 0)
+        if tok <= 0:
+            return 1 if row.get("turns", 0) > 0 else 0
+        if tok <= q1:
+            return 1
+        if tok <= q2:
+            return 2
+        if tok <= q3:
+            return 3
+        return 4
+
+    if use_color:
+        glyphs = (
+            "\x1b[38;5;238m▪ \x1b[0m",
+            "\x1b[38;5;24m■ \x1b[0m",
+            "\x1b[38;5;32m■ \x1b[0m",
+            "\x1b[38;5;39m■ \x1b[0m",
+            "\x1b[38;5;51m■ \x1b[0m",
+        )
+        c_dim = "\x1b[2m"
+        c_title = "\x1b[1;36m"
+        c_reset = "\x1b[0m"
+    else:
+        glyphs = (". ", "░ ", "▒ ", "▓ ", "█ ")
+        c_dim = c_title = c_reset = ""
+
+    month_chars = [" "] * (num_weeks * 2 + 3)
+    prev_month = -1
+    next_free = 0
+    for w in range(num_weeks):
+        col_mon = grid_start + timedelta(weeks=w)
+        if w == 0 or col_mon.month != prev_month:
+            if w * 2 >= next_free:
+                lbl = col_mon.strftime("%b")
+                for offset, ch in enumerate(lbl):
+                    if w * 2 + offset < len(month_chars):
+                        month_chars[w * 2 + offset] = ch
+                next_free = w * 2 + 4
+            prev_month = col_mon.month
+    month_line = "     " + "".join(month_chars).rstrip()
+
+    lines = [
+        f"{c_title}Activity Heatmap (last {num_weeks} weeks){c_reset}",
+        f"{c_dim}{month_line}{c_reset}",
+    ]
+    day_labels = ("Mon", "   ", "Wed", "   ", "Fri", "   ", "   ")
+    for dow in range(7):
+        row_cells: list[str] = []
+        for w in range(num_weeks):
+            cdate = grid_start + timedelta(weeks=w, days=dow)
+            lvl = cell_level(cdate.strftime("%Y-%m-%d"), cdate > ref_date)
+            row_cells.append(glyphs[lvl])
+        lines.append(f"{c_dim}{day_labels[dow]}{c_reset}  {''.join(row_cells).rstrip()}")
+
+    legend = f"     {c_dim}Less {c_reset}{''.join(glyphs)}{c_dim}More{c_reset}"
+    lines.append(legend)
+    return lines
+
+
+def _format_fun_fact(report: dict[str, Any], cost_estimate: dict[str, Any] | None) -> str:
+    """Build a crisp contextual comparison tagline for the bottom of Overview."""
+    at = report["all_time"]
+    total_ctx = at["total_context_tokens"]
+    if total_ctx <= 0:
+        return "No token activity in this period — press Up/Down to switch period."
+    total_in = at["input_tokens"] + at["cache_read_tokens"]
+    cache_pct = (at["cache_read_tokens"] / total_in * 100.0) if total_in else 0.0
+    if total_ctx >= 780_000:
+        mult = total_ctx / 780_000.0
+        mult_s = f"~{int(round(mult)):,}x" if mult >= 10 else f"~{mult:.1f}x"
+        base = f"You've processed {mult_s} more tokens than War and Peace."
+    else:
+        mult = total_ctx / 65_000.0
+        base = f"You've processed ~{mult:.1f}x The Great Gatsby in context."
+    extras = [f"Cache hit: {cache_pct:.1f}%"]
+    if cost_estimate and cost_estimate.get("cache_savings_usd", 0.0) > 0:
+        extras.append(f"Saved ~{fmt_usd(cost_estimate['cache_savings_usd'])}")
+    return f"{base}  ({' | '.join(extras)})"
+
+
 def _get_tui_body_lines(
     tab_index: int,
     report: dict[str, Any],
@@ -1595,26 +2007,34 @@ def _get_tui_body_lines(
     quota_error: str | None,
     quota_loaded: bool,
     days_limit: int | None,
+    heatmap_daily: list[dict[str, Any]] | None = None,
+    width: int = 100,
+    use_color: bool = False,
 ) -> list[str]:
     """Return unclipped content lines for the selected TUI tab."""
     if tab_index == 0:
-        lines = list(_render_summary_lines(report))
+        cal_rows = heatmap_daily if heatmap_daily is not None else report["daily"]
+        lines = _render_kpi_cards(report, width=width, use_color=use_color)
+        lines.append("")
+        lines.extend(_render_heatmap_lines(cal_rows, width=width, use_color=use_color))
+        lines.append("")
+        lines.append(_format_fun_fact(report, cost_estimate))
         surf = _render_surface_lines(report)
         if surf:
             lines.extend(["", *surf])
-        lines.extend(["", *_render_daily_lines(report, days_limit)])
+        lines.extend(["", *_render_daily_lines(report, days_limit=0)])
         return lines
     if tab_index == 1:
-        return _render_model_lines(report)
+        return _render_model_lines(report, use_color=use_color, show_bars=True)
     if tab_index == 2:
-        return _render_cost_lines(cost_estimate)
+        return _render_cost_lines(cost_estimate, use_color=use_color, show_bars=True)
     if tab_index == 3:
         return _render_top_conv_lines(report, top_n=20)
     if tab_index == 4:
         return _render_activity_lines(report)
     if not quota_loaded:
         return ["--- Live Quota Remaining (via agy /usage) ---", "  Loading live quota from `agy /usage`..."]
-    return _render_quota_lines(quota_analytics, quota_error)
+    return _render_quota_lines(quota_analytics, quota_error, use_color=use_color, show_bars=True)
 
 
 def render_tui_screen(
@@ -1630,20 +2050,31 @@ def render_tui_screen(
     width: int,
     height: int,
     use_color: bool = True,
+    period_label: str | None = None,
+    heatmap_daily: list[dict[str, Any]] | None = None,
 ) -> str:
     """Render one full terminal frame for the interactive tabbed TUI."""
-    safe_w = max(48, width)
+    safe_w = max(56, width)
     safe_h = max(12, height)
     tab_idx = tab_index % len(TUI_TABS)
 
-    days_label = "All" if days_limit == 0 or days_limit is None else f"{days_limit}d"
+    if period_label is None:
+        if days_limit == 1:
+            period_label = "Today"
+        elif days_limit == 0 or days_limit is None:
+            period_label = "All"
+        else:
+            period_label = f"{days_limit}d"
+
     surf_label = surface_filter or "all"
-    title_plain = f"Antigravity Token Usage Tracker v{__version__}  |  Days: {days_label}  |  Surface: {surf_label}"
+    at = report["all_time"]
+    span_str = f"{at['first_date'] or '-'} -> {at['last_date'] or '-'}"
 
     c_reset = "\x1b[0m" if use_color else ""
-    c_bold_cyan = "\x1b[1;36m" if use_color else ""
     c_active_tab = "\x1b[1;30;46m" if use_color else ""
+    c_active_period = "\x1b[1;30;47m" if use_color else ""
     c_dim = "\x1b[2m" if use_color else ""
+    c_cyan = "\x1b[1;36m" if use_color else ""
 
     tab_parts: list[str] = []
     for idx, label in enumerate(TUI_TABS, start=1):
@@ -1653,11 +2084,24 @@ def render_tui_screen(
         else:
             tab_parts.append(f"{c_dim} {chip} {c_reset}" if use_color else f" {chip} ")
 
-    header_lines = [
-        f"{c_bold_cyan}{title_plain[: safe_w - 1]}{c_reset}",
-        " ".join(tab_parts),
-        "-" * (safe_w - 1),
-    ]
+    period_parts: list[str] = []
+    known_labels = {lbl for lbl, _ in TUI_PERIODS}
+    for lbl, _ in TUI_PERIODS:
+        if lbl == period_label:
+            period_parts.append(f"{c_active_period} {lbl} {c_reset}" if use_color else f"[{lbl}]")
+        else:
+            period_parts.append(f"{c_dim}{lbl}{c_reset}" if use_color else lbl)
+    if period_label not in known_labels:
+        tag = f"[{period_label}]"
+        period_parts.append(f"{c_active_period} {period_label} {c_reset}" if use_color else tag)
+
+    line1 = _truncate_ansi(" ".join(tab_parts), safe_w - 1)
+    line2 = _truncate_ansi(
+        f"{c_cyan}Period:{c_reset} {' '.join(period_parts)}  {c_dim}|{c_reset}  "
+        f"{c_cyan}Span:{c_reset} {span_str}  {c_dim}|{c_reset}  {c_cyan}Surface:{c_reset} {surf_label}",
+        safe_w - 1,
+    )
+    header_lines = [line1, line2, "-" * (safe_w - 1)]
 
     body_lines = _get_tui_body_lines(
         tab_index=tab_idx,
@@ -1667,11 +2111,14 @@ def render_tui_screen(
         quota_error=quota_error,
         quota_loaded=quota_loaded,
         days_limit=days_limit,
+        heatmap_daily=heatmap_daily,
+        width=safe_w,
+        use_color=use_color,
     )
     body_height = max(4, safe_h - 6)
     max_scroll = max(0, len(body_lines) - body_height)
     clamped_scroll = max(0, min(scroll_offset, max_scroll))
-    visible = [ln[: safe_w - 1] for ln in body_lines[clamped_scroll : clamped_scroll + body_height]]
+    visible = [_truncate_ansi(ln, safe_w - 1) for ln in body_lines[clamped_scroll : clamped_scroll + body_height]]
     while len(visible) < body_height:
         visible.append("")
 
@@ -1682,11 +2129,16 @@ def render_tui_screen(
     else:
         scroll_info = f"Showing all {len(body_lines)} lines"
 
-    hotkeys = "[1-6/<- ->/Tab] Tabs  [Up/Down/jk] Scroll  [d] Days  [s] Surface  [r] Refresh  [q] Quit"
+    if safe_w >= 114:
+        hotkeys = "[<-/->] Tabs  [Up/Down] Period (Today/All/7d/14d/30d)  [jk/PgUpDn] Scroll  [s] Surface  [r] Refresh  [q] Quit"
+    elif safe_w >= 82:
+        hotkeys = "[<-/->] Tabs  [Up/Down] Period  [jk] Scroll  [s] Surface  [r] Refresh  [q] Quit"
+    else:
+        hotkeys = "[<-/->] Tabs [Up/Down] Period [jk] Scroll [s] Surf [r] Ref [q] Quit"
     footer_lines = [
         "-" * (safe_w - 1),
-        f"{c_dim}{scroll_info[: safe_w - 1]}{c_reset}",
-        f"{c_dim}{hotkeys[: safe_w - 1]}{c_reset}",
+        _truncate_ansi(f"{c_dim}{scroll_info}{c_reset}", safe_w - 1),
+        _truncate_ansi(f"{c_dim}{hotkeys}{c_reset}", safe_w - 1),
     ]
 
     frame = "\n".join(header_lines + visible + footer_lines)
@@ -1708,7 +2160,7 @@ def _is_tty(stream: Any) -> bool:
 
 def run_tui(
     gemini_dir: Path,
-    initial_days: int,
+    initial_period_idx: int | None,
     initial_surface: str | None,
     since: str | None,
     until: str | None,
@@ -1728,24 +2180,44 @@ def run_tui(
     _enable_windows_vt_mode()
     use_color = not bool(os.environ.get("NO_COLOR"))
 
-    days_cycle = [7, 14, 30, 0]
-    days_limit = initial_days
+    period_idx: int | None = initial_period_idx
+    custom_since = since
+    custom_until = until
     surface_cycle: list[str | None] = [None, *SURFACES]
     surface_filter = initial_surface
 
-    def load_data(force_refresh: bool) -> tuple[dict[str, Any], dict[str, Any]]:
-        rep = collect_usage(
+    def active_period_bounds() -> tuple[str, int, str | None, str | None]:
+        if period_idx is None:
+            return "Custom", 0, custom_since, custom_until
+        lbl, dval = TUI_PERIODS[period_idx]
+        p_since, p_until = _period_to_since_until(dval)
+        return lbl, dval, p_since, p_until
+
+    def load_data(force_refresh: bool) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+        _, _, p_since, p_until = active_period_bounds()
+        full_rep = collect_usage(
             gemini_dir,
             refresh=force_refresh,
             surface_filter=surface_filter,
-            since=since,
-            until=until,
+            since=None,
+            until=None,
             top_conversations=20,
         )
+        if p_since is None and p_until is None:
+            rep = full_rep
+        else:
+            rep = collect_usage(
+                gemini_dir,
+                refresh=False,
+                surface_filter=surface_filter,
+                since=p_since,
+                until=p_until,
+                top_conversations=20,
+            )
         cost = estimate_costs(rep["all_time"]["by_model"], pricing_table, pricing_source)
-        return rep, cost
+        return rep, cost, full_rep["daily"]
 
-    report, cost_estimate = load_data(initial_refresh)
+    report, cost_estimate, heatmap_daily = load_data(initial_refresh)
     quota_analytics: list[dict[str, Any]] | None = None
     quota_error: str | None = None
     quota_loaded = False
@@ -1760,6 +2232,7 @@ def run_tui(
 
     def draw() -> None:
         term = shutil.get_terminal_size((100, 28))
+        p_label, p_days, _, _ = active_period_bounds()
         frame = render_tui_screen(
             tab_index=tab_index,
             report=report,
@@ -1767,12 +2240,14 @@ def run_tui(
             quota_analytics=quota_analytics,
             quota_error=quota_error,
             quota_loaded=quota_loaded,
-            days_limit=days_limit,
+            days_limit=p_days,
             surface_filter=surface_filter,
             scroll_offset=scroll_offset,
             width=term.columns,
             height=term.lines,
             use_color=use_color,
+            period_label=p_label,
+            heatmap_daily=heatmap_daily,
         )
         sys.stdout.write(frame)
         sys.stdout.flush()
@@ -1805,31 +2280,41 @@ def run_tui(
             elif key in ("LEFT", "h"):
                 tab_index = (tab_index - 1) % len(TUI_TABS)
                 scroll_offset = 0
-            elif key in ("DOWN", "j"):
+            elif key in ("DOWN", "d", "D"):
+                period_idx = 0 if period_idx is None else (period_idx + 1) % len(TUI_PERIODS)
+                report, cost_estimate, heatmap_daily = load_data(False)
+                scroll_offset = 0
+            elif key == "UP":
+                period_idx = (len(TUI_PERIODS) - 1) if period_idx is None else (period_idx - 1) % len(TUI_PERIODS)
+                report, cost_estimate, heatmap_daily = load_data(False)
+                scroll_offset = 0
+            elif key == "j":
+                term = shutil.get_terminal_size((100, 28))
+                _, p_days, _, _ = active_period_bounds()
                 body = _get_tui_body_lines(
-                    tab_index, report, cost_estimate, quota_analytics, quota_error, quota_loaded, days_limit
+                    tab_index, report, cost_estimate, quota_analytics, quota_error, quota_loaded, p_days,
+                    heatmap_daily=heatmap_daily, width=max(56, term.columns), use_color=use_color,
                 )
-                body_h = max(4, shutil.get_terminal_size((100, 28)).lines - 6)
+                body_h = max(4, term.lines - 6)
                 scroll_offset = min(max(0, len(body) - body_h), scroll_offset + 1)
-            elif key in ("UP", "k"):
+            elif key == "k":
                 scroll_offset = max(0, scroll_offset - 1)
             elif key == "PGDN":
+                term = shutil.get_terminal_size((100, 28))
+                _, p_days, _, _ = active_period_bounds()
                 body = _get_tui_body_lines(
-                    tab_index, report, cost_estimate, quota_analytics, quota_error, quota_loaded, days_limit
+                    tab_index, report, cost_estimate, quota_analytics, quota_error, quota_loaded, p_days,
+                    heatmap_daily=heatmap_daily, width=max(56, term.columns), use_color=use_color,
                 )
-                body_h = max(4, shutil.get_terminal_size((100, 28)).lines - 6)
+                body_h = max(4, term.lines - 6)
                 scroll_offset = min(max(0, len(body) - body_h), scroll_offset + max(1, body_h - 2))
             elif key == "PGUP":
                 body_h = max(4, shutil.get_terminal_size((100, 28)).lines - 6)
                 scroll_offset = max(0, scroll_offset - max(1, body_h - 2))
-            elif key in ("d", "D"):
-                cur_idx = days_cycle.index(days_limit) if days_limit in days_cycle else 1
-                days_limit = days_cycle[(cur_idx + 1) % len(days_cycle)]
-                scroll_offset = 0
             elif key in ("s", "S"):
                 cur_idx = surface_cycle.index(surface_filter) if surface_filter in surface_cycle else 0
                 surface_filter = surface_cycle[(cur_idx + 1) % len(surface_cycle)]
-                report, cost_estimate = load_data(False)
+                report, cost_estimate, heatmap_daily = load_data(False)
                 scroll_offset = 0
             elif key in ("r", "R"):
                 if tab_index == 5:
@@ -1840,7 +2325,7 @@ def run_tui(
                     quota_error = qerr
                     quota_loaded = True
                 else:
-                    report, cost_estimate = load_data(True)
+                    report, cost_estimate, heatmap_daily = load_data(True)
                     scroll_offset = 0
     finally:
         sys.stdout.write("\x1b[?25h\x1b[?1049l")
@@ -2090,9 +2575,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if launch_tui:
         assert pricing_table is not None
+        period_day_map = {dval: idx for idx, (_, dval) in enumerate(TUI_PERIODS)}
+        if since or until:
+            initial_period_idx: int | None = None
+        elif args.all:
+            initial_period_idx = 1
+        elif args.days is not None:
+            initial_period_idx = period_day_map.get(args.days)
+            if initial_period_idx is None:
+                since, until = _period_to_since_until(args.days)
+        else:
+            initial_period_idx = 0
         return run_tui(
             gemini_dir=gemini_dir,
-            initial_days=days_limit,
+            initial_period_idx=initial_period_idx,
             initial_surface=args.surface,
             since=since,
             until=until,
