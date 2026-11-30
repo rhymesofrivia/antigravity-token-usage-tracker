@@ -12,6 +12,8 @@ Works out of the box on **macOS**, **Linux**, and **Windows** (Python 3.8+, stan
 
 ## Features
 
+- **Interactive Tabbed TUI (`agy-tokens`):** Run `agy-tokens` in any terminal to browse 6 tabs (`[1] Overview`, `[2] Models`, `[3] Cost`, `[4] Top`, `[5] Activity`, `[6] Quota`) with single-key navigation, scroll, day-window cycling (`d`), surface cycling (`s`), and instant refresh (`r`).
+- **Quick Focused Views & Combinable Short Flags:** Run `agy-tokens cost`, `models`, `quota`, `top`, `activity`, `daily`, or `full` (plus aliases `m`, `c`, `q`, `t`, `act`, `all`) or combine short flags like `agy-tokens -mcq`.
 - **Exact & Fast Local Accounting:** Prefers compact `transcript.jsonl` (falling back to `transcript_full.jsonl`) across `antigravity`, `antigravity-cli`, and `antigravity-ide` for noticeably faster cold scans with identical token counts.
 - **Per-Model Breakdown (`--by-model`):** See conversation counts, turns, input, output, and cache-read tokens broken down by model (and included automatically in `--json` output).
 - **Top Conversations (`--top-conversations [N]`):** Rank your heaviest sessions with turns, cache hit %, dominant model, and new token totals.
@@ -104,22 +106,53 @@ pipx install git+https://github.com/rhymesofrivia/antigravity-token-usage-tracke
 
 ## Usage
 
-### Terminal (0 LLM Tokens)
+### 1. Interactive TUI (0 LLM Tokens)
+
+Simply run:
 
 ```text
-agy-tokens                              # Last 14 days + all-time summary
-agy-tokens --all                        # Full all-time daily breakdown
-agy-tokens --days 30                    # Last 30 days
+agy-tokens
+```
+
+Navigate with single keys:
+- `1`-`6`, `←`/`→`, or `Tab` — Switch tabs (`Overview`, `Models`, `Cost`, `Top`, `Activity`, `Quota`)
+- `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn` — Scroll long tables
+- `d` — Cycle day window (`7d` -> `14d` -> `30d` -> `All`)
+- `s` — Cycle surface (`all` -> `app` -> `cli` -> `ide`)
+- `r` — Refresh transcripts (or re-fetch live quota on Tab 6)
+- `q` / `Esc` — Quit
+
+*(When piped or run with `--no-tui`, `--json`, or `--format`, it automatically outputs plain text/data so scripts never break.)*
+
+### 2. Quick Focused Views & Short Flags
+
+```text
+agy-tokens models                       # Only per-model breakdown (alias: m)
+agy-tokens cost                         # Only API-equivalent cost & cache savings (alias: c)
+agy-tokens quota                        # Only live quota pace & ETA (alias: q; instant)
+agy-tokens top                          # Only top 10 heaviest conversations (alias: t)
+agy-tokens activity                     # Only thinking, tool calls & errors (alias: act)
+agy-tokens daily                        # Only overview + daily breakdown
+agy-tokens full                         # All sections + live quota (alias: all)
+agy-tokens -mcq -d 7                    # Combinable short flags: models + cost + quota, 7 days
+```
+
+### 3. Full Flag Reference
+
+```text
+agy-tokens --no-tui                     # Plain text summary + last 14 days
+agy-tokens -a / --all                   # Full all-time daily breakdown
+agy-tokens -d / --days 30               # Last 30 days
 agy-tokens --since 2026-11-01 --until 2026-11-30  # Inclusive date range
-agy-tokens --by-model                   # Include per-model token usage table
-agy-tokens --top-conversations 10       # Top 10 heaviest conversations
-agy-tokens --activity                   # Thinking turns, tool calls & error rate
-agy-tokens --cost                       # Estimated API cost & cache savings (USD)
-agy-tokens --quota                      # Live remaining quota, burn pace & ETA
-agy-tokens --surface app                # Filter by surface: app, cli, or ide
-agy-tokens --format md                  # Output format: text, json, csv, or md
-agy-tokens --refresh                    # Bypass cache and re-scan all transcripts
-agy-tokens --json                       # Shorthand for --format json
+agy-tokens -m / --by-model              # Include per-model token usage table
+agy-tokens -t / --top-conversations 10  # Top 10 heaviest conversations
+agy-tokens -A / --activity              # Thinking turns, tool calls & error rate
+agy-tokens -c / --cost                  # Estimated API cost & cache savings (USD)
+agy-tokens -q / --quota                 # Live remaining quota, burn pace & ETA
+agy-tokens -s / --surface app           # Filter by surface: app, cli, or ide
+agy-tokens -f / --format md             # Output format: text, json, csv, or md
+agy-tokens -r / --refresh               # Bypass cache and re-scan all transcripts
+agy-tokens -j / --json                  # Shorthand for --format json
 ```
 
 ### Custom Pricing Override (`--cost`)

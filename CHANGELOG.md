@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.4.0] - 2026-11-30
+
+### Added
+- **Zero-Dependency Interactive Tabbed TUI:** Running bare `agy-tokens` in an interactive terminal now launches a 6-tab TUI (`Overview`, `Models`, `Cost`, `Top`, `Activity`, `Quota`) with single-key navigation (`1`-`6`, arrows, `Tab`, `j`/`k` scroll), `d` to cycle day windows (`7d`/`14d`/`30d`/`All`), `s` to cycle surfaces, `r` to refresh, and `q`/`Esc` to quit. Automatically falls back to plain output when piped or run with `--no-tui`.
+- **Quick Focused Subcommands:** Added `summary`, `daily`, `models` (`m`), `cost` (`c`), `top` (`t`), `activity` (`act`), `quota` (`q`), `full` (`all`), and `tui` views so single-section queries don't dump a wall of unrelated tables (`quota` skips transcript scanning for instant results).
+- **Combinable Short Flags:** Added `-d`/`--days`, `-a`/`--all`, `-q`/`--quota`, `-s`/`--surface`, `-m`/`--by-model`, `-t`/`--top-conversations`, `-A`/`--activity`, `-c`/`--cost`, `-r`/`--refresh`, `-f`/`--format`, `-j`/`--json`, `-V`/`--version`, plus `--tui`/`--no-tui`.
+
 ## [1.3.0] - 2026-11-30
 
 ### Added

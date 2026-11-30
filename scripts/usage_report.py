@@ -26,10 +26,28 @@ import subprocess
 import sys
 from typing import Any
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 CACHE_VERSION = 3
 SURFACES = ("app", "cli", "ide")
+COMMAND_ALIASES: dict[str, str] = {
+    "summary": "summary",
+    "daily": "daily",
+    "models": "models",
+    "m": "models",
+    "cost": "cost",
+    "c": "cost",
+    "top": "top",
+    "t": "top",
+    "activity": "activity",
+    "act": "activity",
+    "quota": "quota",
+    "q": "quota",
+    "full": "full",
+    "all": "full",
+    "tui": "tui",
+}
+TUI_TABS: tuple[str, ...] = ("Overview", "Models", "Cost", "Top", "Activity", "Quota")
 _ISO_FRAC_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:\d{2}$|$)")
 QUOTA_WINDOW_HOURS: dict[str, float] = {
     "5h": 5.0,
@@ -1198,146 +1216,180 @@ def format_markdown(
     return "\n".join(lines)
 
 
-def print_report(
-    report: dict[str, Any],
-    days_limit: int | None,
-    quota_analytics: list[dict[str, Any]] | None = None,
-    quota_error: str | None = None,
-    show_by_model: bool = False,
-    top_n: int = 0,
-    show_activity: bool = False,
-    cost_estimate: dict[str, Any] | None = None,
-) -> None:
-    """Render the human-readable token usage, cost, activity, and quota report."""
+def _render_summary_lines(report: dict[str, Any]) -> list[str]:
+    """Build lines for the top-level summary block."""
     at = report["all_time"]
     total_in_all = at["input_tokens"] + at["cache_read_tokens"]
     cache_pct = (at["cache_read_tokens"] / total_in_all * 100.0) if total_in_all else 0.0
-
-    print("=== ANTIGRAVITY TOKEN USAGE (ALL-TIME & DAILY) ===")
+    lines = ["=== ANTIGRAVITY TOKEN USAGE (ALL-TIME & DAILY) ==="]
     filter_str = _active_filter_summary(report.get("filters", {}))
     if filter_str:
-        print(f"Filters       : {filter_str}")
-    print(f"Span          : {at['first_date'] or '-'} -> {at['last_date'] or '-'}")
-    print(
-        f"Conversations : {at['conversations_total']} total "
-        f"({at['conversations_with_exact_tokens']} with exact token logs, "
-        f"{at['conversations_legacy_no_tokens']} legacy without token fields)"
+        lines.append(f"Filters       : {filter_str}")
+    lines.extend(
+        [
+            f"Span          : {at['first_date'] or '-'} -> {at['last_date'] or '-'}",
+            (
+                f"Conversations : {at['conversations_total']} total "
+                f"({at['conversations_with_exact_tokens']} with exact token logs, "
+                f"{at['conversations_legacy_no_tokens']} legacy without token fields)"
+            ),
+            (
+                f"Activity      : {fmt_int(at['user_inputs'])} user prompts | "
+                f"{fmt_int(at['turns'])} model turns"
+            ),
+            (
+                f"New Tokens    : {fmt_int(at['new_tokens'])} "
+                f"(Input: {fmt_int(at['input_tokens'])} + Output: {fmt_int(at['output_tokens'])})"
+            ),
+            (
+                f"Cache Read    : {fmt_int(at['cache_read_tokens'])} "
+                f"({cache_pct:.1f}% of total input context)"
+            ),
+            f"Total Context : {fmt_int(at['total_context_tokens'])}",
+        ]
     )
-    print(
-        f"Activity      : {fmt_int(at['user_inputs'])} user prompts | "
-        f"{fmt_int(at['turns'])} model turns"
-    )
-    print(
-        f"New Tokens    : {fmt_int(at['new_tokens'])} "
-        f"(Input: {fmt_int(at['input_tokens'])} + Output: {fmt_int(at['output_tokens'])})"
-    )
-    print(
-        f"Cache Read    : {fmt_int(at['cache_read_tokens'])} "
-        f"({cache_pct:.1f}% of total input context)"
-    )
-    print(f"Total Context : {fmt_int(at['total_context_tokens'])}")
+    return lines
 
-    if at["by_surface"]:
-        print("\n--- By Surface ---")
-        for surf, sdata in sorted(at["by_surface"].items()):
-            print(
-                f"  {surf:<4} | convs: {sdata['conversations']:>3} | "
-                f"turns: {sdata['turns']:>4} | "
-                f"new: {fmt_int(sdata['input_tokens'] + sdata['output_tokens']):>12} | "
-                f"cache: {fmt_int(sdata['cache_read_tokens']):>13}"
-            )
 
-    if show_by_model and at.get("by_model"):
-        print("\n--- By Model ---")
-        model_w = max(12, min(36, max(len(m) for m in at["by_model"])))
-        m_header = (
-            f"{'Model':<{model_w}} | {'Conv':>4} | {'Turn':>5} | "
-            f"{'Input':>11} | {'Output':>9} | {'CacheRead':>12} | {'NewTok(I+O)':>12}"
+def _render_context_header_line(report: dict[str, Any]) -> str:
+    """Build a compact 1-line span/filter context header for focused subcommands."""
+    at = report["all_time"]
+    parts = [f"Span: {at['first_date'] or '-'} -> {at['last_date'] or '-'}"]
+    parts.append(f"{at['conversations_total']} convs")
+    parts.append(f"{fmt_int(at['turns'])} turns")
+    filter_str = _active_filter_summary(report.get("filters", {}))
+    if filter_str:
+        parts.append(filter_str)
+    return "[" + " | ".join(parts) + "]"
+
+
+def _render_surface_lines(report: dict[str, Any]) -> list[str]:
+    """Build lines for the By Surface section."""
+    by_surface = report["all_time"].get("by_surface") or {}
+    if not by_surface:
+        return []
+    lines = ["--- By Surface ---"]
+    for surf, sdata in sorted(by_surface.items()):
+        lines.append(
+            f"  {surf:<4} | convs: {sdata['conversations']:>3} | "
+            f"turns: {sdata['turns']:>4} | "
+            f"new: {fmt_int(sdata['input_tokens'] + sdata['output_tokens']):>12} | "
+            f"cache: {fmt_int(sdata['cache_read_tokens']):>13}"
         )
-        print(m_header)
-        print("-" * len(m_header))
-        for mname, mdata in at["by_model"].items():
-            label = mname if len(mname) <= model_w else mname[: model_w - 3] + "..."
-            print(
-                f"{label:<{model_w}} | {mdata['conversations']:>4} | {mdata['turns']:>5} | "
-                f"{fmt_int(mdata['input_tokens']):>11} | {fmt_int(mdata['output_tokens']):>9} | "
-                f"{fmt_int(mdata['cache_read_tokens']):>12} | {fmt_int(mdata['new_tokens']):>12}"
-            )
+    return lines
 
-    if top_n > 0 and report.get("top_conversations"):
-        top_rows = report["top_conversations"][:top_n]
-        print(f"\n--- Top {len(top_rows)} Conversations ---")
-        model_w = max(14, min(28, max(len(c["top_model"]) for c in top_rows)))
-        t_header = (
-            f"{'Conversation':<12} | {'Surf':<4} | {'LastDate':<10} | "
-            f"{'Turn':>5} | {'Cache%':>6} | {'TopModel':<{model_w}} | {'NewTok(I+O)':>12}"
+
+def _render_model_lines(report: dict[str, Any]) -> list[str]:
+    """Build lines for the By Model table."""
+    by_model = report["all_time"].get("by_model") or {}
+    if not by_model:
+        return ["--- By Model ---", "  No model usage recorded for this selection."]
+    model_w = max(12, min(36, max(len(m) for m in by_model)))
+    m_header = (
+        f"{'Model':<{model_w}} | {'Conv':>4} | {'Turn':>5} | "
+        f"{'Input':>11} | {'Output':>9} | {'CacheRead':>12} | {'NewTok(I+O)':>12}"
+    )
+    lines = ["--- By Model ---", m_header, "-" * len(m_header)]
+    for mname, mdata in by_model.items():
+        label = mname if len(mname) <= model_w else mname[: model_w - 3] + "..."
+        lines.append(
+            f"{label:<{model_w}} | {mdata['conversations']:>4} | {mdata['turns']:>5} | "
+            f"{fmt_int(mdata['input_tokens']):>11} | {fmt_int(mdata['output_tokens']):>9} | "
+            f"{fmt_int(mdata['cache_read_tokens']):>12} | {fmt_int(mdata['new_tokens']):>12}"
         )
-        print(t_header)
-        print("-" * len(t_header))
-        for c in top_rows:
-            cid = c["conversation_id"][:12]
-            m_lbl = c["top_model"]
-            if len(m_lbl) > model_w:
-                m_lbl = m_lbl[: model_w - 3] + "..."
-            print(
-                f"{cid:<12} | {c['surface']:<4} | {c['last_date'] or '-':<10} | "
-                f"{c['turns']:>5} | {c['cache_hit_pct']:>5.1f}% | {m_lbl:<{model_w}} | "
-                f"{fmt_int(c['new_tokens']):>12}"
-            )
+    return lines
 
-    if show_activity and report.get("activity"):
-        act = report["activity"]
-        print("\n--- Activity & Tool Calls ---")
-        print(
+
+def _render_top_conv_lines(report: dict[str, Any], top_n: int) -> list[str]:
+    """Build lines for the Top Conversations table."""
+    top_all = report.get("top_conversations") or []
+    if top_n <= 0 or not top_all:
+        return [f"--- Top {max(top_n, 0)} Conversations ---", "  No conversations recorded for this selection."]
+    top_rows = top_all[:top_n]
+    model_w = max(14, min(28, max(len(c["top_model"]) for c in top_rows)))
+    t_header = (
+        f"{'Conversation':<12} | {'Surf':<4} | {'LastDate':<10} | "
+        f"{'Turn':>5} | {'Cache%':>6} | {'TopModel':<{model_w}} | {'NewTok(I+O)':>12}"
+    )
+    lines = [f"--- Top {len(top_rows)} Conversations ---", t_header, "-" * len(t_header)]
+    for c in top_rows:
+        cid = c["conversation_id"][:12]
+        m_lbl = c["top_model"]
+        if len(m_lbl) > model_w:
+            m_lbl = m_lbl[: model_w - 3] + "..."
+        lines.append(
+            f"{cid:<12} | {c['surface']:<4} | {c['last_date'] or '-':<10} | "
+            f"{c['turns']:>5} | {c['cache_hit_pct']:>5.1f}% | {m_lbl:<{model_w}} | "
+            f"{fmt_int(c['new_tokens']):>12}"
+        )
+    return lines
+
+
+def _render_activity_lines(report: dict[str, Any]) -> list[str]:
+    """Build lines for the Activity & Tool Calls section."""
+    act = report.get("activity")
+    if not act:
+        return ["--- Activity & Tool Calls ---", "  No activity recorded for this selection."]
+    lines = [
+        "--- Activity & Tool Calls ---",
+        (
             f"  Thinking Turns : {fmt_int(act['thinking_turns'])} "
             f"({act['thinking_pct_of_turns']:.1f}% of model turns)"
-        )
-        print(
+        ),
+        (
             f"  Tool Calls     : {fmt_int(act['tool_calls_total'])} "
             f"({act['avg_tools_per_turn']:.2f} per turn)"
-        )
-        print(
+        ),
+        (
             f"  Errors         : {fmt_int(act['errors_total'])} "
             f"({act['error_rate_pct']:.2f}% of model turns)"
-        )
-        if act["top_tools"]:
-            top_str = ", ".join(f"{t['name']} ({fmt_int(t['count'])})" for t in act["top_tools"][:8])
-            print(f"  Top Tools      : {top_str}")
+        ),
+    ]
+    if act["top_tools"]:
+        top_str = ", ".join(f"{t['name']} ({fmt_int(t['count'])})" for t in act["top_tools"][:8])
+        lines.append(f"  Top Tools      : {top_str}")
+    return lines
 
-    if cost_estimate is not None:
-        print("\n--- Estimated API Equivalent Cost (approximate) ---")
-        print(f"  Note           : {cost_estimate['disclaimer']}")
-        print(f"  Pricing Source : {cost_estimate['pricing_source']}")
-        print(f"  Estimated Cost : {fmt_usd(cost_estimate['actual_usd'])}")
-        print(f"  Without Cache  : {fmt_usd(cost_estimate['without_cache_usd'])}")
-        print(
+
+def _render_cost_lines(cost_estimate: dict[str, Any] | None) -> list[str]:
+    """Build lines for the Estimated API Equivalent Cost section."""
+    if cost_estimate is None:
+        return ["--- Estimated API Equivalent Cost (approximate) ---", "  Cost data unavailable."]
+    lines = [
+        "--- Estimated API Equivalent Cost (approximate) ---",
+        f"  Note           : {cost_estimate['disclaimer']}",
+        f"  Pricing Source : {cost_estimate['pricing_source']}",
+        f"  Estimated Cost : {fmt_usd(cost_estimate['actual_usd'])}",
+        f"  Without Cache  : {fmt_usd(cost_estimate['without_cache_usd'])}",
+        (
             f"  Cache Savings  : {fmt_usd(cost_estimate['cache_savings_usd'])} "
             f"({cost_estimate['cache_savings_pct']:.1f}%)"
-        )
-        if cost_estimate["models"]:
-            c_w = max(12, min(32, max(len(m["model"]) for m in cost_estimate["models"])))
-            c_header = (
-                f"  {'Model':<{c_w}} | {'EstCost':>9} | {'NoCache':>9} | {'Saved':>9}"
+        ),
+    ]
+    if cost_estimate["models"]:
+        c_w = max(12, min(32, max(len(m["model"]) for m in cost_estimate["models"])))
+        c_header = f"  {'Model':<{c_w}} | {'EstCost':>9} | {'NoCache':>9} | {'Saved':>9}"
+        lines.append(c_header)
+        lines.append("  " + "-" * (len(c_header) - 2))
+        for m in cost_estimate["models"]:
+            mlbl = m["model"] if len(m["model"]) <= c_w else m["model"][: c_w - 3] + "..."
+            lines.append(
+                f"  {mlbl:<{c_w}} | {fmt_usd(m['actual_usd']):>9} | "
+                f"{fmt_usd(m['without_cache_usd']):>9} | {fmt_usd(m['cache_savings_usd']):>9}"
             )
-            print(c_header)
-            print("  " + "-" * (len(c_header) - 2))
-            for m in cost_estimate["models"]:
-                mlbl = m["model"] if len(m["model"]) <= c_w else m["model"][: c_w - 3] + "..."
-                print(
-                    f"  {mlbl:<{c_w}} | {fmt_usd(m['actual_usd']):>9} | "
-                    f"{fmt_usd(m['without_cache_usd']):>9} | {fmt_usd(m['cache_savings_usd']):>9}"
-                )
-        if cost_estimate["unpriced_models"]:
-            print(f"  Unpriced       : {', '.join(cost_estimate['unpriced_models'])}")
+    if cost_estimate["unpriced_models"]:
+        lines.append(f"  Unpriced       : {', '.join(cost_estimate['unpriced_models'])}")
+    return lines
 
+
+def _render_daily_lines(report: dict[str, Any], days_limit: int | None) -> list[str]:
+    """Build lines for the Daily Breakdown table."""
     filtered = filter_daily_rows(report["daily"], days_limit)
-    print(f"\n--- Daily Breakdown ({len(filtered)} days shown) ---")
     header = (
         f"{'Date':<10} | {'Conv':>4} | {'Turn':>4} | "
         f"{'Input':>10} | {'Output':>9} | {'CacheRead':>12} | {'NewTok(I+O)':>12}"
     )
-    print(header)
-    print("-" * len(header))
+    lines = [f"--- Daily Breakdown ({len(filtered)} days shown) ---", header, "-" * len(header)]
     for d in filtered:
         if (
             d["input_tokens"] == 0
@@ -1352,24 +1404,449 @@ def print_report(
             out_s = fmt_int(d["output_tokens"])
             cache_s = fmt_int(d["cache_read_tokens"])
             new_s = fmt_int(d["new_tokens"])
-        print(
+        lines.append(
             f"{d['date']:<10} | {d['conversations']:>4} | {d['turns']:>4} | "
             f"{inp_s:>10} | {out_s:>9} | "
             f"{cache_s:>12} | {new_s:>12}"
         )
+    return lines
 
+
+def _render_quota_lines(
+    quota_analytics: list[dict[str, Any]] | None,
+    quota_error: str | None,
+) -> list[str]:
+    """Build lines for the Live Quota Remaining section."""
     if quota_analytics:
-        print("\n--- Live Quota Remaining (via agy /usage) ---")
+        lines = ["--- Live Quota Remaining (via agy /usage) ---"]
         for q in quota_analytics:
-            print(
+            lines.append(
                 f"  {q['group']:<21} | {q['bucket']:<26} | "
                 f"{q['remaining_pct']:5.1f}% left | resets {q['reset_display']}"
             )
             pace_line = _format_quota_pace_line(q)
             if pace_line:
-                print(f"    {pace_line}")
-    elif quota_error:
-        print(f"\n--- Live Quota Unavailable ---\n  {quota_error}")
+                lines.append(f"    {pace_line}")
+        return lines
+    if quota_error:
+        return ["--- Live Quota Unavailable ---", f"  {quota_error}"]
+    return ["--- Live Quota Unavailable ---", "  No quota data returned."]
+
+
+def print_report(
+    report: dict[str, Any],
+    days_limit: int | None,
+    quota_analytics: list[dict[str, Any]] | None = None,
+    quota_error: str | None = None,
+    show_by_model: bool = False,
+    top_n: int = 0,
+    show_activity: bool = False,
+    cost_estimate: dict[str, Any] | None = None,
+) -> None:
+    """Render the human-readable token usage, cost, activity, and quota report."""
+    sections: list[list[str]] = [_render_summary_lines(report)]
+
+    surface_lines = _render_surface_lines(report)
+    if surface_lines:
+        sections.append(surface_lines)
+    if show_by_model and report["all_time"].get("by_model"):
+        sections.append(_render_model_lines(report))
+    if top_n > 0 and report.get("top_conversations"):
+        sections.append(_render_top_conv_lines(report, top_n))
+    if show_activity and report.get("activity"):
+        sections.append(_render_activity_lines(report))
+    if cost_estimate is not None:
+        sections.append(_render_cost_lines(cost_estimate))
+
+    sections.append(_render_daily_lines(report, days_limit))
+
+    if quota_analytics or quota_error:
+        sections.append(_render_quota_lines(quota_analytics, quota_error))
+
+    print("\n\n".join("\n".join(sec) for sec in sections))
+
+
+def print_focused_view(
+    command: str,
+    report: dict[str, Any] | None,
+    days_limit: int | None,
+    quota_analytics: list[dict[str, Any]] | None = None,
+    quota_error: str | None = None,
+    top_n: int = 10,
+    cost_estimate: dict[str, Any] | None = None,
+) -> None:
+    """Print only the focused section requested by a short subcommand."""
+    if command == "quota":
+        print("\n".join(_render_quota_lines(quota_analytics, quota_error)))
+        return
+
+    assert report is not None
+    if command in ("summary", "daily"):
+        print_report(
+            report,
+            days_limit=days_limit,
+            quota_analytics=quota_analytics,
+            quota_error=quota_error,
+        )
+        return
+
+    if command == "full":
+        print_report(
+            report,
+            days_limit=days_limit,
+            quota_analytics=quota_analytics,
+            quota_error=quota_error,
+            show_by_model=True,
+            top_n=max(top_n, 10),
+            show_activity=True,
+            cost_estimate=cost_estimate,
+        )
+        return
+
+    lines: list[str] = [_render_context_header_line(report), ""]
+    if command == "models":
+        lines.extend(_render_model_lines(report))
+    elif command == "cost":
+        lines.extend(_render_cost_lines(cost_estimate))
+    elif command == "top":
+        lines.extend(_render_top_conv_lines(report, max(top_n, 10) if top_n <= 0 else top_n))
+    elif command == "activity":
+        lines.extend(_render_activity_lines(report))
+    print("\n".join(lines))
+
+
+def _enable_windows_vt_mode() -> None:
+    """Enable ANSI/VT100 processing on Windows console stdout when available."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+def _read_tui_key() -> str:
+    """Read a single keypress cross-platform without echoing."""
+    if os.name == "nt":
+        import msvcrt
+
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):
+            ext = msvcrt.getwch()
+            return {
+                "K": "LEFT",
+                "M": "RIGHT",
+                "H": "UP",
+                "P": "DOWN",
+                "I": "PGUP",
+                "Q": "PGDN",
+            }.get(ext, "")
+        if ch in ("\x03", "\x1b"):
+            return "QUIT"
+        if ch == "\t":
+            return "NEXT"
+        return ch
+
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == "\x03":
+            return "QUIT"
+        if ch == "\x1b":
+            rlist, _, _ = select.select([fd], [], [], 0.03)
+            if not rlist:
+                return "QUIT"
+            seq1 = sys.stdin.read(1)
+            if seq1 == "[":
+                rlist2, _, _ = select.select([fd], [], [], 0.03)
+                if not rlist2:
+                    return ""
+                seq2 = sys.stdin.read(1)
+                if seq2 in ("5", "6"):
+                    select.select([fd], [], [], 0.03)
+                    sys.stdin.read(1)
+                    return "PGUP" if seq2 == "5" else "PGDN"
+                return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}.get(seq2, "")
+            return ""
+        if ch == "\t":
+            return "NEXT"
+        return ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def _get_tui_body_lines(
+    tab_index: int,
+    report: dict[str, Any],
+    cost_estimate: dict[str, Any] | None,
+    quota_analytics: list[dict[str, Any]] | None,
+    quota_error: str | None,
+    quota_loaded: bool,
+    days_limit: int | None,
+) -> list[str]:
+    """Return unclipped content lines for the selected TUI tab."""
+    if tab_index == 0:
+        lines = list(_render_summary_lines(report))
+        surf = _render_surface_lines(report)
+        if surf:
+            lines.extend(["", *surf])
+        lines.extend(["", *_render_daily_lines(report, days_limit)])
+        return lines
+    if tab_index == 1:
+        return _render_model_lines(report)
+    if tab_index == 2:
+        return _render_cost_lines(cost_estimate)
+    if tab_index == 3:
+        return _render_top_conv_lines(report, top_n=20)
+    if tab_index == 4:
+        return _render_activity_lines(report)
+    if not quota_loaded:
+        return ["--- Live Quota Remaining (via agy /usage) ---", "  Loading live quota from `agy /usage`..."]
+    return _render_quota_lines(quota_analytics, quota_error)
+
+
+def render_tui_screen(
+    tab_index: int,
+    report: dict[str, Any],
+    cost_estimate: dict[str, Any] | None,
+    quota_analytics: list[dict[str, Any]] | None,
+    quota_error: str | None,
+    quota_loaded: bool,
+    days_limit: int | None,
+    surface_filter: str | None,
+    scroll_offset: int,
+    width: int,
+    height: int,
+    use_color: bool = True,
+) -> str:
+    """Render one full terminal frame for the interactive tabbed TUI."""
+    safe_w = max(48, width)
+    safe_h = max(12, height)
+    tab_idx = tab_index % len(TUI_TABS)
+
+    days_label = "All" if days_limit == 0 or days_limit is None else f"{days_limit}d"
+    surf_label = surface_filter or "all"
+    title_plain = f"Antigravity Token Usage Tracker v{__version__}  |  Days: {days_label}  |  Surface: {surf_label}"
+
+    c_reset = "\x1b[0m" if use_color else ""
+    c_bold_cyan = "\x1b[1;36m" if use_color else ""
+    c_active_tab = "\x1b[1;30;46m" if use_color else ""
+    c_dim = "\x1b[2m" if use_color else ""
+
+    tab_parts: list[str] = []
+    for idx, label in enumerate(TUI_TABS, start=1):
+        chip = f"[{idx}] {label}"
+        if idx - 1 == tab_idx:
+            tab_parts.append(f"{c_active_tab} {chip} {c_reset}" if use_color else f"*{chip}*")
+        else:
+            tab_parts.append(f"{c_dim} {chip} {c_reset}" if use_color else f" {chip} ")
+
+    header_lines = [
+        f"{c_bold_cyan}{title_plain[: safe_w - 1]}{c_reset}",
+        " ".join(tab_parts),
+        "-" * (safe_w - 1),
+    ]
+
+    body_lines = _get_tui_body_lines(
+        tab_index=tab_idx,
+        report=report,
+        cost_estimate=cost_estimate,
+        quota_analytics=quota_analytics,
+        quota_error=quota_error,
+        quota_loaded=quota_loaded,
+        days_limit=days_limit,
+    )
+    body_height = max(4, safe_h - 6)
+    max_scroll = max(0, len(body_lines) - body_height)
+    clamped_scroll = max(0, min(scroll_offset, max_scroll))
+    visible = [ln[: safe_w - 1] for ln in body_lines[clamped_scroll : clamped_scroll + body_height]]
+    while len(visible) < body_height:
+        visible.append("")
+
+    if len(body_lines) > body_height:
+        start_num = clamped_scroll + 1
+        end_num = min(len(body_lines), clamped_scroll + body_height)
+        scroll_info = f"Lines {start_num}-{end_num} of {len(body_lines)}"
+    else:
+        scroll_info = f"Showing all {len(body_lines)} lines"
+
+    hotkeys = "[1-6/<- ->/Tab] Tabs  [Up/Down/jk] Scroll  [d] Days  [s] Surface  [r] Refresh  [q] Quit"
+    footer_lines = [
+        "-" * (safe_w - 1),
+        f"{c_dim}{scroll_info[: safe_w - 1]}{c_reset}",
+        f"{c_dim}{hotkeys[: safe_w - 1]}{c_reset}",
+    ]
+
+    frame = "\n".join(header_lines + visible + footer_lines)
+    if use_color:
+        return "\x1b[H\x1b[2J" + frame
+    return frame
+
+
+def _is_tty(stream: Any) -> bool:
+    """Safely check whether a stream is an interactive TTY."""
+    fn = getattr(stream, "isatty", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn())
+    except OSError:
+        return False
+
+
+def run_tui(
+    gemini_dir: Path,
+    initial_days: int,
+    initial_surface: str | None,
+    since: str | None,
+    until: str | None,
+    pricing_table: dict[str, dict[str, float]],
+    pricing_source: str,
+    initial_refresh: bool = False,
+    preload_quota: bool = False,
+) -> int:
+    """Run the interactive single-key tabbed terminal UI."""
+    if not (_is_tty(sys.stdin) and _is_tty(sys.stdout)):
+        print(
+            "Error: Interactive TUI requires a TTY terminal (pass --no-tui or a subcommand like `models`, `cost`, `quota`).",
+            file=sys.stderr,
+        )
+        return 1
+
+    _enable_windows_vt_mode()
+    use_color = not bool(os.environ.get("NO_COLOR"))
+
+    days_cycle = [7, 14, 30, 0]
+    days_limit = initial_days
+    surface_cycle: list[str | None] = [None, *SURFACES]
+    surface_filter = initial_surface
+
+    def load_data(force_refresh: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+        rep = collect_usage(
+            gemini_dir,
+            refresh=force_refresh,
+            surface_filter=surface_filter,
+            since=since,
+            until=until,
+            top_conversations=20,
+        )
+        cost = estimate_costs(rep["all_time"]["by_model"], pricing_table, pricing_source)
+        return rep, cost
+
+    report, cost_estimate = load_data(initial_refresh)
+    quota_analytics: list[dict[str, Any]] | None = None
+    quota_error: str | None = None
+    quota_loaded = False
+    if preload_quota:
+        qdata, qerr = fetch_live_quota()
+        quota_analytics = compute_quota_analytics(qdata) if qdata else None
+        quota_error = qerr
+        quota_loaded = True
+
+    tab_index = 5 if preload_quota else 0
+    scroll_offset = 0
+
+    def draw() -> None:
+        term = shutil.get_terminal_size((100, 28))
+        frame = render_tui_screen(
+            tab_index=tab_index,
+            report=report,
+            cost_estimate=cost_estimate,
+            quota_analytics=quota_analytics,
+            quota_error=quota_error,
+            quota_loaded=quota_loaded,
+            days_limit=days_limit,
+            surface_filter=surface_filter,
+            scroll_offset=scroll_offset,
+            width=term.columns,
+            height=term.lines,
+            use_color=use_color,
+        )
+        sys.stdout.write(frame)
+        sys.stdout.flush()
+
+    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    sys.stdout.flush()
+    try:
+        while True:
+            draw()
+            if tab_index == 5 and not quota_loaded:
+                qdata, qerr = fetch_live_quota()
+                quota_analytics = compute_quota_analytics(qdata) if qdata else None
+                quota_error = qerr
+                quota_loaded = True
+                draw()
+
+            try:
+                key = _read_tui_key()
+            except KeyboardInterrupt:
+                break
+
+            if key in ("QUIT", "q", "Q"):
+                break
+            if key in ("1", "2", "3", "4", "5", "6"):
+                tab_index = int(key) - 1
+                scroll_offset = 0
+            elif key in ("RIGHT", "NEXT", "l"):
+                tab_index = (tab_index + 1) % len(TUI_TABS)
+                scroll_offset = 0
+            elif key in ("LEFT", "h"):
+                tab_index = (tab_index - 1) % len(TUI_TABS)
+                scroll_offset = 0
+            elif key in ("DOWN", "j"):
+                body = _get_tui_body_lines(
+                    tab_index, report, cost_estimate, quota_analytics, quota_error, quota_loaded, days_limit
+                )
+                body_h = max(4, shutil.get_terminal_size((100, 28)).lines - 6)
+                scroll_offset = min(max(0, len(body) - body_h), scroll_offset + 1)
+            elif key in ("UP", "k"):
+                scroll_offset = max(0, scroll_offset - 1)
+            elif key == "PGDN":
+                body = _get_tui_body_lines(
+                    tab_index, report, cost_estimate, quota_analytics, quota_error, quota_loaded, days_limit
+                )
+                body_h = max(4, shutil.get_terminal_size((100, 28)).lines - 6)
+                scroll_offset = min(max(0, len(body) - body_h), scroll_offset + max(1, body_h - 2))
+            elif key == "PGUP":
+                body_h = max(4, shutil.get_terminal_size((100, 28)).lines - 6)
+                scroll_offset = max(0, scroll_offset - max(1, body_h - 2))
+            elif key in ("d", "D"):
+                cur_idx = days_cycle.index(days_limit) if days_limit in days_cycle else 1
+                days_limit = days_cycle[(cur_idx + 1) % len(days_cycle)]
+                scroll_offset = 0
+            elif key in ("s", "S"):
+                cur_idx = surface_cycle.index(surface_filter) if surface_filter in surface_cycle else 0
+                surface_filter = surface_cycle[(cur_idx + 1) % len(surface_cycle)]
+                report, cost_estimate = load_data(False)
+                scroll_offset = 0
+            elif key in ("r", "R"):
+                if tab_index == 5:
+                    quota_loaded = False
+                    draw()
+                    qdata, qerr = fetch_live_quota()
+                    quota_analytics = compute_quota_analytics(qdata) if qdata else None
+                    quota_error = qerr
+                    quota_loaded = True
+                else:
+                    report, cost_estimate = load_data(True)
+                    scroll_offset = 0
+    finally:
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+
+    return 0
 
 
 def configure_stdio() -> None:
@@ -1390,19 +1867,69 @@ def _validate_iso_date(value: str, flag_name: str, parser: argparse.ArgumentPars
     return value
 
 
+def resolve_command(raw_cmd: str | None) -> str | None:
+    """Map a positional subcommand or alias to its canonical view name."""
+    if raw_cmd is None:
+        return None
+    return COMMAND_ALIASES.get(raw_cmd.strip().lower())
+
+
+def should_launch_tui(
+    args: argparse.Namespace,
+    command: str | None,
+    stdin_tty: bool,
+    stdout_tty: bool,
+) -> bool:
+    """Return True when the CLI should launch the interactive tabbed TUI."""
+    if args.no_tui or args.json or (args.format is not None and args.format != "text"):
+        return False
+    if args.tui or command == "tui":
+        return True
+    if command is not None:
+        return False
+    explicit_flags = (
+        args.all
+        or args.days is not None
+        or args.by_model
+        or args.cost
+        or args.activity
+        or args.top_conversations > 0
+        or args.quota
+        or args.since is not None
+        or args.until is not None
+        or args.surface is not None
+    )
+    if explicit_flags:
+        return False
+    return bool(stdin_tty and stdout_tty)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="agy-tokens",
-        description="Report daily and all-time Antigravity token usage.",
+        description=(
+            "Report daily and all-time Antigravity token usage. "
+            "Run bare `agy-tokens` in a terminal for the interactive tabbed TUI, "
+            "or pass a quick view: summary, daily, models (m), cost (c), top (t), "
+            "activity (act), quota (q), full (all), tui."
+        ),
     )
     parser.add_argument(
+        "command",
+        nargs="?",
+        default=None,
+        help="Optional quick view: summary, daily, models (m), cost (c), top (t), activity (act), quota (q), full (all), tui.",
+    )
+    parser.add_argument(
+        "-d",
         "--days",
         type=int,
         default=None,
         help="Show last N days in daily table (0 for all days; default: 14, or all when --since/--until is set).",
     )
     parser.add_argument(
+        "-a",
         "--all",
         action="store_true",
         help="Show all recorded days (same as --days 0).",
@@ -1418,22 +1945,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Filter metrics through YYYY-MM-DD (inclusive).",
     )
     parser.add_argument(
+        "-q",
         "--quota",
         action="store_true",
         help="Also query live remaining model quotas and burn pace via `agy --print /usage`.",
     )
     parser.add_argument(
+        "-s",
         "--surface",
         choices=SURFACES,
         default=None,
         help="Filter usage to a single Antigravity surface (app, cli, or ide).",
     )
     parser.add_argument(
+        "-m",
         "--by-model",
         action="store_true",
         help="Show per-model token usage breakdown.",
     )
     parser.add_argument(
+        "-t",
         "--top-conversations",
         nargs="?",
         const=10,
@@ -1443,11 +1974,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show the top N heaviest conversations (default 10 when flag is passed).",
     )
     parser.add_argument(
+        "-A",
         "--activity",
         action="store_true",
         help="Show thinking turns, tool-call counts, and error rate summary.",
     )
     parser.add_argument(
+        "-c",
         "--cost",
         action="store_true",
         help="Show approximate API-equivalent USD cost and cache savings estimate.",
@@ -1458,22 +1991,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to a custom JSON model pricing override file (USD per 1M tokens).",
     )
     parser.add_argument(
+        "-r",
         "--refresh",
         action="store_true",
         help="Ignore local file cache and re-scan all transcripts.",
     )
     parser.add_argument(
+        "-f",
         "--format",
         choices=("text", "json", "csv", "md"),
         default=None,
         help="Output format: text (default), json, csv, or md.",
     )
     parser.add_argument(
+        "-j",
         "--json",
         action="store_true",
         help="Output machine-readable JSON (shorthand for --format json).",
     )
     parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Launch the interactive tabbed terminal UI.",
+    )
+    parser.add_argument(
+        "--no-tui",
+        action="store_true",
+        help="Print plain text instead of launching the interactive TUI.",
+    )
+    parser.add_argument(
+        "-V",
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
@@ -1486,6 +2033,13 @@ def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    command = resolve_command(args.command)
+    if args.command is not None and command is None:
+        parser.error(
+            f"Unknown view {args.command!r}. Choose from: "
+            "summary, daily, models (m), cost (c), top (t), activity (act), quota (q), full (all), tui."
+        )
 
     if args.days is not None and args.days < 0:
         parser.error("--days must be >= 0.")
@@ -1510,14 +2064,58 @@ def main(argv: list[str] | None = None) -> int:
         days_limit = 14
 
     gemini_dir = get_gemini_dir()
+    launch_tui = should_launch_tui(
+        args,
+        command=command,
+        stdin_tty=_is_tty(sys.stdin),
+        stdout_tty=_is_tty(sys.stdout),
+    )
+
+    show_by_model = args.by_model or command in ("models", "full")
+    show_cost = args.cost or command in ("cost", "full")
+    show_activity = args.activity or command in ("activity", "full")
+    top_n = args.top_conversations
+    if command in ("top", "full") and top_n <= 0:
+        top_n = 10
+    want_quota = args.quota or command in ("quota", "full")
+
     pricing_table: dict[str, dict[str, float]] | None = None
     pricing_source = ""
-    if args.cost or args.pricing_file:
+    if show_cost or args.pricing_file or launch_tui:
         try:
             pricing_table, pricing_source = load_pricing_table(gemini_dir, args.pricing_file)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
+
+    if launch_tui:
+        assert pricing_table is not None
+        return run_tui(
+            gemini_dir=gemini_dir,
+            initial_days=days_limit,
+            initial_surface=args.surface,
+            since=since,
+            until=until,
+            pricing_table=pricing_table,
+            pricing_source=pricing_source,
+            initial_refresh=args.refresh,
+            preload_quota=args.quota,
+        )
+
+    # Fast path for `agy-tokens quota` in plain text mode: skip transcript scan.
+    if command == "quota" and out_format == "text" and not (
+        args.by_model or args.cost or args.activity or args.top_conversations > 0
+    ):
+        quota_data, quota_error = fetch_live_quota()
+        quota_analytics = compute_quota_analytics(quota_data) if quota_data else None
+        print_focused_view(
+            "quota",
+            report=None,
+            days_limit=days_limit,
+            quota_analytics=quota_analytics,
+            quota_error=quota_error,
+        )
+        return 0
 
     report = collect_usage(
         gemini_dir,
@@ -1525,22 +2123,22 @@ def main(argv: list[str] | None = None) -> int:
         surface_filter=args.surface,
         since=since,
         until=until,
-        top_conversations=args.top_conversations,
+        top_conversations=top_n,
     )
 
     cost_estimate = (
         estimate_costs(report["all_time"]["by_model"], pricing_table, pricing_source)
-        if pricing_table is not None and args.cost
+        if pricing_table is not None and show_cost
         else None
     )
 
-    quota_data, quota_error = fetch_live_quota() if args.quota else (None, None)
+    quota_data, quota_error = fetch_live_quota() if want_quota else (None, None)
     quota_analytics = compute_quota_analytics(quota_data) if quota_data else None
 
     if out_format == "json":
         out = dict(report)
-        if args.top_conversations > 0:
-            out["top_conversations"] = report["top_conversations"][: args.top_conversations]
+        if top_n > 0:
+            out["top_conversations"] = report["top_conversations"][:top_n]
         if cost_estimate is not None:
             out["cost_estimate"] = cost_estimate
         if quota_data is not None:
@@ -1559,11 +2157,21 @@ def main(argv: list[str] | None = None) -> int:
                 days_limit=days_limit,
                 quota_analytics=quota_analytics,
                 quota_error=quota_error,
-                show_by_model=args.by_model,
-                top_n=args.top_conversations,
-                show_activity=args.activity,
+                show_by_model=show_by_model,
+                top_n=top_n,
+                show_activity=show_activity,
                 cost_estimate=cost_estimate,
             )
+        )
+    elif command is not None and command != "tui":
+        print_focused_view(
+            command,
+            report=report,
+            days_limit=days_limit,
+            quota_analytics=quota_analytics,
+            quota_error=quota_error,
+            top_n=top_n,
+            cost_estimate=cost_estimate,
         )
     else:
         print_report(
@@ -1571,9 +2179,9 @@ def main(argv: list[str] | None = None) -> int:
             days_limit=days_limit,
             quota_analytics=quota_analytics,
             quota_error=quota_error,
-            show_by_model=args.by_model,
-            top_n=args.top_conversations,
-            show_activity=args.activity,
+            show_by_model=show_by_model,
+            top_n=top_n,
+            show_activity=show_activity,
             cost_estimate=cost_estimate,
         )
     return 0

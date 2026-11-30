@@ -737,6 +737,212 @@ class UsageReportTests(unittest.TestCase):
         self.assertEqual(manifest["version"], usage_report.__version__)
         self.assertEqual(m.group(1), usage_report.__version__)
 
+    def test_focused_subcommands_output_only_requested_section(self) -> None:
+        log = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-sub" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_jsonl(
+            log,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-29T10:00:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 3000,
+                    "output_tokens": 200,
+                    "thinking": "step",
+                    "tool_calls": [{"name": "read_file"}],
+                }
+            ],
+        )
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_GEMINI_DIR": str(self.gemini_dir)}):
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_m:
+                rc_m = usage_report.main(["models"])
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_c:
+                rc_c = usage_report.main(["c"])
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_t:
+                rc_t = usage_report.main(["top"])
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_a:
+                rc_a = usage_report.main(["act"])
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_f:
+                rc_f = usage_report.main(["full"])
+            with mock.patch("usage_report.collect_usage", side_effect=AssertionError("should skip scan")):
+                with mock.patch("usage_report.fetch_live_quota", return_value=(None, "no agy")):
+                    with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_q:
+                        rc_q = usage_report.main(["quota"])
+
+        self.assertEqual([rc_m, rc_c, rc_t, rc_a, rc_f, rc_q], [0, 0, 0, 0, 0, 0])
+        self.assertIn("--- By Model ---", buf_m.getvalue())
+        self.assertNotIn("--- Daily Breakdown", buf_m.getvalue())
+
+        self.assertIn("--- Estimated API Equivalent Cost", buf_c.getvalue())
+        self.assertNotIn("--- By Model ---", buf_c.getvalue())
+
+        self.assertIn("--- Top 1 Conversations ---", buf_t.getvalue())
+        self.assertNotIn("--- Daily Breakdown", buf_t.getvalue())
+
+        self.assertIn("--- Activity & Tool Calls ---", buf_a.getvalue())
+        self.assertNotIn("--- By Model ---", buf_a.getvalue())
+
+        self.assertIn("--- Live Quota Unavailable ---", buf_q.getvalue())
+
+        full_out = buf_f.getvalue()
+        self.assertIn("--- By Model ---", full_out)
+        self.assertIn("--- Estimated API Equivalent Cost", full_out)
+        self.assertIn("--- Activity & Tool Calls ---", full_out)
+        self.assertIn("--- Daily Breakdown", full_out)
+
+    def test_short_flags_combinable(self) -> None:
+        log = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-short" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_jsonl(
+            log,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-29T10:00:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 500,
+                    "output_tokens": 100,
+                }
+            ],
+        )
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_GEMINI_DIR": str(self.gemini_dir)}):
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_mc:
+                rc1 = usage_report.main(["-mc", "-d", "7"])
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_aj:
+                rc2 = usage_report.main(["-Aj"])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertIn("--- By Model ---", buf_mc.getvalue())
+        self.assertIn("--- Estimated API Equivalent Cost", buf_mc.getvalue())
+        parsed = json.loads(buf_aj.getvalue())
+        self.assertIn("activity", parsed)
+
+    def test_should_launch_tui_rules(self) -> None:
+        parser = usage_report.build_parser()
+        bare = parser.parse_args([])
+        self.assertTrue(usage_report.should_launch_tui(bare, None, True, True))
+        self.assertFalse(usage_report.should_launch_tui(bare, None, False, True))
+        self.assertFalse(usage_report.should_launch_tui(bare, None, True, False))
+        self.assertFalse(usage_report.should_launch_tui(bare, "models", True, True))
+        self.assertTrue(usage_report.should_launch_tui(bare, "tui", False, False))
+
+        no_tui = parser.parse_args(["--no-tui"])
+        self.assertFalse(usage_report.should_launch_tui(no_tui, None, True, True))
+
+        forced_tui = parser.parse_args(["--tui"])
+        self.assertTrue(usage_report.should_launch_tui(forced_tui, None, False, False))
+
+        json_args = parser.parse_args(["--tui", "--json"])
+        self.assertFalse(usage_report.should_launch_tui(json_args, "tui", True, True))
+
+        cost_flag = parser.parse_args(["-c"])
+        self.assertFalse(usage_report.should_launch_tui(cost_flag, None, True, True))
+
+    def test_render_tui_screen_all_tabs_and_scrolling(self) -> None:
+        log = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-tui" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        records = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": f"2026-11-{day:02d}T10:00:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 100 * day,
+                "cache_read_tokens": 200 * day,
+                "output_tokens": 20 * day,
+                "thinking": "ok",
+                "tool_calls": [{"name": "read_file"}],
+            }
+            for day in range(1, 20)
+        ]
+        write_jsonl(log, records)
+
+        report = usage_report.collect_usage(self.gemini_dir, top_conversations=20)
+        table, src = usage_report.load_pricing_table(self.gemini_dir)
+        cost = usage_report.estimate_costs(report["all_time"]["by_model"], table, src)
+        q_analytics = [
+            {
+                "group": "Gemini Models",
+                "bucket": "Weekly Limit Remaining",
+                "window": "weekly",
+                "unit": "day",
+                "remaining_pct": 50.0,
+                "used_pct": 50.0,
+                "reset_time": "2026-12-03T10:00:00Z",
+                "reset_display": "2026-12-03 13:00",
+                "hours_until_reset": 72.0,
+                "safe_budget_per_unit": 16.7,
+                "pace_per_unit": 12.5,
+                "eta_hours": 96.0,
+                "status": "on_track",
+            }
+        ]
+
+        # Test all 6 tabs render cleanly without ANSI escapes when use_color=False
+        for idx, expected_marker in [
+            (0, "=== ANTIGRAVITY TOKEN USAGE"),
+            (1, "--- By Model ---"),
+            (2, "--- Estimated API Equivalent Cost"),
+            (3, "--- Top 1 Conversations ---"),
+            (4, "--- Activity & Tool Calls ---"),
+            (5, "--- Live Quota Remaining"),
+        ]:
+            frame = usage_report.render_tui_screen(
+                tab_index=idx,
+                report=report,
+                cost_estimate=cost,
+                quota_analytics=q_analytics,
+                quota_error=None,
+                quota_loaded=True,
+                days_limit=0,
+                surface_filter=None,
+                scroll_offset=0,
+                width=100,
+                height=24,
+                use_color=False,
+            )
+            self.assertIn(expected_marker, frame)
+            self.assertIn("[q] Quit", frame)
+
+        # Lazy quota state before load
+        loading_frame = usage_report.render_tui_screen(
+            tab_index=5,
+            report=report,
+            cost_estimate=cost,
+            quota_analytics=None,
+            quota_error=None,
+            quota_loaded=False,
+            days_limit=14,
+            surface_filter="app",
+            scroll_offset=0,
+            width=100,
+            height=20,
+            use_color=False,
+        )
+        self.assertIn("Loading live quota", loading_frame)
+
+        # Scroll clipping on Overview with short terminal height
+        scrolled_frame = usage_report.render_tui_screen(
+            tab_index=0,
+            report=report,
+            cost_estimate=cost,
+            quota_analytics=None,
+            quota_error=None,
+            quota_loaded=False,
+            days_limit=0,
+            surface_filter=None,
+            scroll_offset=10,
+            width=100,
+            height=14,
+            use_color=False,
+        )
+        self.assertIn("Lines 11-", scrolled_frame)
+
 
 class _CaptureIO:
     def __init__(self) -> None:
@@ -748,6 +954,9 @@ class _CaptureIO:
 
     def flush(self) -> None:
         pass
+
+    def isatty(self) -> bool:
+        return False
 
     def getvalue(self) -> str:
         return "".join(self._chunks)

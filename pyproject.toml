@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-token-usage-tracker"
-version = "1.3.0"
+version = "1.4.0"
 description = "Zero-dependency CLI & Antigravity plugin for tracking exact local daily/all-time token usage, per-model breakdowns, cache savings, and live quotas."
 readme = "README.md"
 license = { text = "MIT" }

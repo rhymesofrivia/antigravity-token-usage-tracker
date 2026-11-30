@@ -16,15 +16,16 @@ approximate API-equivalent cost estimates, and live quota pace/ETA.
 
 ## Steps
 
-1. Run the local reporter script directly with the flags matching the user's
-   question (`--all`, `--by-model`, `--top-conversations [N]`, `--cost`,
-   `--activity`, `--quota`, `--surface app|cli|ide`, `--since YYYY-MM-DD`,
-   `--until YYYY-MM-DD`, `--format text|json|csv|md`):
+1. Run the local reporter script in non-interactive mode using quick views
+   (`models`, `cost`, `top`, `activity`, `quota`, `full`, `daily`) or flags
+   (`-a`/`--all`, `-m`/`--by-model`, `-t`/`--top-conversations [N]`,
+   `-c`/`--cost`, `-A`/`--activity`, `-q`/`--quota`, `-s`/`--surface app|cli|ide`,
+   `--since YYYY-MM-DD`, `--until YYYY-MM-DD`, `-f`/`--format text|json|csv|md`):
 
    - **If `agy-tokens` is on `PATH` (macOS / Linux / Windows):**
 
      ```sh
-     agy-tokens --all --by-model --quota
+     agy-tokens full
      ```
 
    - **Otherwise (directory-portable, relative to this `SKILL.md` file):**
@@ -38,15 +39,16 @@ approximate API-equivalent cost estimates, and live quota pace/ETA.
      - **macOS / Linux (bash / zsh):**
 
        ```bash
-       python3 "$HOME/.gemini/config/plugins/token-usage-tracker/scripts/usage_report.py" --all --by-model --quota
+       python3 "$HOME/.gemini/config/plugins/token-usage-tracker/scripts/usage_report.py" full
        ```
 
      - **Windows (PowerShell):**
 
        ```powershell
-       python "$env:USERPROFILE\.gemini\config\plugins\token-usage-tracker\scripts\usage_report.py" --all --by-model --quota
+       python "$env:USERPROFILE\.gemini\config\plugins\token-usage-tracker\scripts\usage_report.py" full
        ```
 
 2. Present the summary, requested breakdowns, and live quota pace concisely.
-   Remind the user that running `agy-tokens` directly in a terminal prints the
-   exact same report with **zero LLM token usage**.
+   Remind the user that running `agy-tokens` directly in a terminal opens the
+   interactive tabbed TUI (or `agy-tokens cost`, `models`, `quota`, `top`,
+   `activity` for instant single-view reports) with **zero LLM token usage**.
