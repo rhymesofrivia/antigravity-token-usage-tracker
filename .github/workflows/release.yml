@@ -24,18 +24,21 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Verify tag matches plugin.json and usage_report.py
+      - name: Verify tag matches plugin.json, pyproject.toml, and usage_report.py
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           python -c "
-          import json, os, sys
+          import json, os, pathlib, re, sys
           sys.path.insert(0, 'scripts')
           import usage_report
           tag = os.environ['TAG_NAME'].lstrip('v')
           manifest = json.load(open('plugin.json', encoding='utf-8'))
-          assert tag == manifest['version'] == usage_report.__version__, (
-              f'Version mismatch: tag={tag}, plugin.json={manifest[\"version\"]}, script={usage_report.__version__}'
+          q = chr(34)
+          m = re.search(r'(?m)^version\s*=\s*' + q + r'([^' + q + r']+)' + q, pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))
+          assert m is not None, 'Missing version in pyproject.toml'
+          assert tag == manifest['version'] == usage_report.__version__ == m.group(1), (
+              f'Version mismatch: tag={tag}, plugin.json={manifest.get(\"version\")}, pyproject={m.group(1)}, script={usage_report.__version__}'
           )
           print(f'Verified release version {tag}')
           "

@@ -3,16 +3,20 @@
 
 Reads local transcript.jsonl (with transcript_full.jsonl fallback) logs from
 ~/.gemini/antigravity/brain, ~/.gemini/antigravity-cli/brain, and
-~/.gemini/antigravity-ide/brain, caches parsed per-file daily & model aggregates
-by (mtime_ns, size), and reports exact input, cache read, and output token
-counts without making any LLM API calls.
+~/.gemini/antigravity-ide/brain, caches parsed per-file daily aggregates by
+(mtime_ns, size), and reports exact input, cache read, and output token counts,
+per-model breakdowns, top conversations, activity stats, approximate API-equivalent
+costs, live quota pace/ETA, and CSV/Markdown/JSON exports without making any
+LLM API calls.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import csv
 from datetime import datetime, timedelta
+import io
 import json
 import os
 from pathlib import Path
@@ -22,11 +26,35 @@ import subprocess
 import sys
 from typing import Any
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 SURFACES = ("app", "cli", "ide")
 _ISO_FRAC_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:\d{2}$|$)")
+QUOTA_WINDOW_HOURS: dict[str, float] = {
+    "5h": 5.0,
+    "weekly": 168.0,
+}
+
+# Approximate reference USD rates per 1M tokens for optional --cost estimates.
+# Users can override or extend via ~/.gemini/config/plugin_data/token-usage-tracker/pricing.json
+# or --pricing-file.
+DEFAULT_PRICING_PER_1M: dict[str, dict[str, float]] = {
+    "gemini-4-neon": {"input": 1.25, "cache_read": 0.3125, "output": 10.0},
+    "gemini-4-carbon": {"input": 0.60, "cache_read": 0.15, "output": 4.0},
+    "gemini-4-hydrogen": {"input": 1.25, "cache_read": 0.3125, "output": 10.0},
+    "gemini-pro-orchestrator": {"input": 1.25, "cache_read": 0.3125, "output": 10.0},
+    "gemini-flash": {"input": 0.15, "cache_read": 0.0375, "output": 0.60},
+    "gemini-3": {"input": 0.30, "cache_read": 0.075, "output": 2.50},
+    "gemini-2.5-pro": {"input": 1.25, "cache_read": 0.3125, "output": 10.0},
+    "gemini-2.5-flash": {"input": 0.15, "cache_read": 0.0375, "output": 0.60},
+    "claude-opus": {"input": 15.0, "cache_read": 1.50, "output": 75.0},
+    "claude-sonnet": {"input": 3.0, "cache_read": 0.30, "output": 15.0},
+    "claude-haiku": {"input": 0.80, "cache_read": 0.08, "output": 4.0},
+    "gpt-oss": {"input": 0.15, "cache_read": 0.075, "output": 0.60},
+    "gpt-5": {"input": 2.50, "cache_read": 0.25, "output": 10.0},
+    "gpt-4o": {"input": 2.50, "cache_read": 1.25, "output": 10.0},
+}
 
 
 def get_gemini_dir() -> Path:
@@ -37,16 +65,20 @@ def get_gemini_dir() -> Path:
     return Path.home() / ".gemini"
 
 
+def get_plugin_data_dir(gemini_dir: Path | None = None) -> Path:
+    """Return the plugin_data directory under ~/.gemini/config/plugin_data."""
+    root = gemini_dir if gemini_dir is not None else get_gemini_dir()
+    return root / "config" / "plugin_data" / "token-usage-tracker"
+
+
 def get_cache_path(gemini_dir: Path | None = None) -> Path:
     """Return the path to the local parsed-transcript cache file."""
-    root = gemini_dir if gemini_dir is not None else get_gemini_dir()
-    return (
-        root
-        / "config"
-        / "plugin_data"
-        / "token-usage-tracker"
-        / "cache.json"
-    )
+    return get_plugin_data_dir(gemini_dir) / "cache.json"
+
+
+def get_pricing_path(gemini_dir: Path | None = None) -> Path:
+    """Return the default path to the optional custom pricing overrides JSON."""
+    return get_plugin_data_dir(gemini_dir) / "pricing.json"
 
 
 def _normalize_iso_timestamp(iso_ts: str) -> str:
@@ -95,6 +127,18 @@ def format_reset_time(iso_ts: str | None) -> str:
     return dt.strftime("%Y-%m-%d %H:%M")
 
 
+def format_duration(hours: float) -> str:
+    """Format a positive duration in hours into a compact human-readable string."""
+    total_minutes = max(0, int(round(hours * 60.0)))
+    if total_minutes < 60:
+        return f"{total_minutes}m"
+    total_hours, mins = divmod(total_minutes, 60)
+    days, rem_hours = divmod(total_hours, 24)
+    if days > 0:
+        return f"{days}d {rem_hours}h"
+    return f"{rem_hours}h {mins}m"
+
+
 def discover_transcripts(
     gemini_dir: Path,
     surface_filter: str | None = None,
@@ -138,10 +182,25 @@ def discover_transcripts(
     return results
 
 
+def _empty_day_bucket() -> dict[str, Any]:
+    return {
+        "has_exact_tokens": False,
+        "turns": 0,
+        "user_inputs": 0,
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "thinking_turns": 0,
+        "tool_calls_total": 0,
+        "errors": 0,
+        "tools": {},
+        "by_model": {},
+    }
+
+
 def parse_transcript_file(path: Path) -> dict[str, Any]:
-    """Parse one transcript JSONL into per-date and per-model token aggregates."""
-    daily: dict[str, dict[str, int]] = {}
-    by_model: dict[str, dict[str, int]] = {}
+    """Parse one transcript JSONL into per-date token, model, and activity aggregates."""
+    daily: dict[str, dict[str, Any]] = {}
     has_exact_tokens = False
     first_date: str | None = None
     last_date: str | None = None
@@ -165,20 +224,38 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
                 if last_date is None or day > last_date:
                     last_date = day
 
-            bucket = daily.setdefault(
-                day,
-                {
-                    "turns": 0,
-                    "user_inputs": 0,
-                    "input_tokens": 0,
-                    "cache_read_tokens": 0,
-                    "output_tokens": 0,
-                },
-            )
+            bucket = daily.get(day)
+            if bucket is None:
+                bucket = _empty_day_bucket()
+                daily[day] = bucket
 
             step_type = entry.get("type")
             if step_type == "USER_INPUT":
                 bucket["user_inputs"] += 1
+
+            thinking = entry.get("thinking")
+            if isinstance(thinking, str) and thinking.strip():
+                bucket["thinking_turns"] += 1
+
+            tool_calls = entry.get("tool_calls")
+            if isinstance(tool_calls, list):
+                bucket["tool_calls_total"] += len(tool_calls)
+                tools_map: dict[str, int] = bucket["tools"]
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        tname = tc.get("name")
+                        if isinstance(tname, str) and tname.strip():
+                            clean_t = tname.strip()
+                            tools_map[clean_t] = tools_map.get(clean_t, 0) + 1
+
+            err_val = entry.get("error")
+            has_err = (
+                (isinstance(err_val, str) and bool(err_val.strip()))
+                or err_val is True
+                or step_type == "ERROR_MESSAGE"
+            )
+            if has_err:
+                bucket["errors"] += 1
 
             has_tok = any(
                 k in entry
@@ -192,18 +269,20 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
                     if isinstance(raw_model, str) and raw_model.strip()
                     else "unspecified"
                 )
-                mb = by_model.setdefault(
-                    model_name,
-                    {
+                day_models: dict[str, dict[str, int]] = bucket["by_model"]
+                mb = day_models.get(model_name)
+                if mb is None:
+                    mb = {
                         "turns": 0,
                         "input_tokens": 0,
                         "cache_read_tokens": 0,
                         "output_tokens": 0,
-                    },
-                )
+                    }
+                    day_models[model_name] = mb
                 mb["turns"] += 1
                 if has_tok:
                     has_exact_tokens = True
+                    bucket["has_exact_tokens"] = True
                     inp = int(entry.get("input_tokens") or 0)
                     cache_r = int(entry.get("cache_read_tokens") or 0)
                     out = int(entry.get("output_tokens") or 0)
@@ -219,7 +298,6 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
         "first_date": first_date,
         "last_date": last_date,
         "daily": daily,
-        "by_model": by_model,
     }
 
 
@@ -251,12 +329,45 @@ def save_cache(cache_path: Path, cache: dict[str, Any]) -> None:
         pass
 
 
+def _date_in_range(day: str, since: str | None, until: str | None) -> bool:
+    """Return True if a YYYY-MM-DD date string matches optional inclusive bounds."""
+    if since is None and until is None:
+        return True
+    if day == "unknown":
+        return False
+    if since is not None and day < since:
+        return False
+    if until is not None and day > until:
+        return False
+    return True
+
+
+def _pick_top_model(conv_models: dict[str, dict[str, int]]) -> str:
+    """Select the dominant model for a single conversation."""
+    if not conv_models:
+        return "-"
+    best = min(
+        conv_models.items(),
+        key=lambda item: (
+            item[0] == "unspecified",
+            -(item[1]["input_tokens"] + item[1]["output_tokens"]),
+            -(item[1]["input_tokens"] + item[1]["cache_read_tokens"] + item[1]["output_tokens"]),
+            -item[1]["turns"],
+            item[0],
+        ),
+    )
+    return best[0]
+
+
 def collect_usage(
     gemini_dir: Path,
     refresh: bool = False,
     surface_filter: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    top_conversations: int = 10,
 ) -> dict[str, Any]:
-    """Aggregate all-time and daily token metrics across discovered transcripts."""
+    """Aggregate all-time, daily, per-model, conversation, and activity metrics."""
     cache_path = get_cache_path(gemini_dir)
     # Only prune stale cache entries when scanning all surfaces; filtered runs
     # must preserve cached parses for other surfaces.
@@ -309,7 +420,15 @@ def collect_usage(
         ),
     }
 
+    thinking_turns = 0
+    tool_calls_total = 0
+    errors_total = 0
+    tools_counter: dict[str, int] = defaultdict(int)
+    conv_summaries: list[dict[str, Any]] = []
+
+    date_filtered = since is not None or until is not None
     cache_dirty = False
+
     for surface, conv_id, path in discover_transcripts(gemini_dir, surface_filter):
         key = str(path)
         try:
@@ -335,50 +454,128 @@ def collect_usage(
             "parsed": parsed,
         }
 
+        matched_days = [
+            (day, vals)
+            for day, vals in parsed.get("daily", {}).items()
+            if _date_in_range(day, since, until)
+        ]
+        if date_filtered and not matched_days:
+            continue
+
+        conv_has_exact = False
+        conv_first: str | None = None
+        conv_last: str | None = None
+        conv_turns = 0
+        conv_user_inputs = 0
+        conv_inp = 0
+        conv_cache = 0
+        conv_out = 0
+        conv_models: dict[str, dict[str, int]] = {}
+
+        for day, vals in matched_days:
+            if vals.get("has_exact_tokens"):
+                conv_has_exact = True
+            if day != "unknown":
+                if conv_first is None or day < conv_first:
+                    conv_first = day
+                if conv_last is None or day > conv_last:
+                    conv_last = day
+
+            dt_row = daily_totals[day]
+            d_turns = vals["turns"]
+            d_uin = vals["user_inputs"]
+            d_inp = vals["input_tokens"]
+            d_cache = vals["cache_read_tokens"]
+            d_out = vals["output_tokens"]
+
+            dt_row["turns"] += d_turns
+            dt_row["user_inputs"] += d_uin
+            dt_row["input_tokens"] += d_inp
+            dt_row["cache_read_tokens"] += d_cache
+            dt_row["output_tokens"] += d_out
+            dt_row["conversations"].add(conv_id)
+            dt_row["surfaces"].add(surface)
+
+            conv_turns += d_turns
+            conv_user_inputs += d_uin
+            conv_inp += d_inp
+            conv_cache += d_cache
+            conv_out += d_out
+
+            thinking_turns += vals.get("thinking_turns", 0)
+            tool_calls_total += vals.get("tool_calls_total", 0)
+            errors_total += vals.get("errors", 0)
+            for tname, tcount in vals.get("tools", {}).items():
+                tools_counter[tname] += tcount
+
+            for mname, mvals in vals.get("by_model", {}).items():
+                cm = conv_models.get(mname)
+                if cm is None:
+                    cm = {
+                        "turns": 0,
+                        "input_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                    }
+                    conv_models[mname] = cm
+                cm["turns"] += mvals["turns"]
+                cm["input_tokens"] += mvals["input_tokens"]
+                cm["cache_read_tokens"] += mvals["cache_read_tokens"]
+                cm["output_tokens"] += mvals["output_tokens"]
+
+        if not date_filtered and parsed.get("has_exact_tokens"):
+            conv_has_exact = True
+
         all_time["conversations_total"] += 1
-        if parsed["has_exact_tokens"]:
+        if conv_has_exact:
             all_time["conversations_with_exact_tokens"] += 1
         else:
             all_time["conversations_legacy_no_tokens"] += 1
 
         surf_stat = all_time["by_surface"][surface]
         surf_stat["conversations"] += 1
+        surf_stat["turns"] += conv_turns
+        surf_stat["input_tokens"] += conv_inp
+        surf_stat["cache_read_tokens"] += conv_cache
+        surf_stat["output_tokens"] += conv_out
 
-        fdate = parsed.get("first_date")
-        ldate = parsed.get("last_date")
-        if fdate and (all_time["first_date"] is None or fdate < all_time["first_date"]):
-            all_time["first_date"] = fdate
-        if ldate and (all_time["last_date"] is None or ldate > all_time["last_date"]):
-            all_time["last_date"] = ldate
+        all_time["turns"] += conv_turns
+        all_time["user_inputs"] += conv_user_inputs
+        all_time["input_tokens"] += conv_inp
+        all_time["cache_read_tokens"] += conv_cache
+        all_time["output_tokens"] += conv_out
 
-        for day, vals in parsed["daily"].items():
-            dt_row = daily_totals[day]
-            dt_row["turns"] += vals["turns"]
-            dt_row["user_inputs"] += vals["user_inputs"]
-            dt_row["input_tokens"] += vals["input_tokens"]
-            dt_row["cache_read_tokens"] += vals["cache_read_tokens"]
-            dt_row["output_tokens"] += vals["output_tokens"]
-            dt_row["conversations"].add(conv_id)
-            dt_row["surfaces"].add(surface)
+        if conv_first and (all_time["first_date"] is None or conv_first < all_time["first_date"]):
+            all_time["first_date"] = conv_first
+        if conv_last and (all_time["last_date"] is None or conv_last > all_time["last_date"]):
+            all_time["last_date"] = conv_last
 
-            all_time["turns"] += vals["turns"]
-            all_time["user_inputs"] += vals["user_inputs"]
-            all_time["input_tokens"] += vals["input_tokens"]
-            all_time["cache_read_tokens"] += vals["cache_read_tokens"]
-            all_time["output_tokens"] += vals["output_tokens"]
-
-            surf_stat["turns"] += vals["turns"]
-            surf_stat["input_tokens"] += vals["input_tokens"]
-            surf_stat["cache_read_tokens"] += vals["cache_read_tokens"]
-            surf_stat["output_tokens"] += vals["output_tokens"]
-
-        for model_name, mvals in parsed.get("by_model", {}).items():
-            mstat = all_time["by_model"][model_name]
+        for mname, cm in conv_models.items():
+            mstat = all_time["by_model"][mname]
             mstat["conversations"] += 1
-            mstat["turns"] += mvals["turns"]
-            mstat["input_tokens"] += mvals["input_tokens"]
-            mstat["cache_read_tokens"] += mvals["cache_read_tokens"]
-            mstat["output_tokens"] += mvals["output_tokens"]
+            mstat["turns"] += cm["turns"]
+            mstat["input_tokens"] += cm["input_tokens"]
+            mstat["cache_read_tokens"] += cm["cache_read_tokens"]
+            mstat["output_tokens"] += cm["output_tokens"]
+
+        conv_in_total = conv_inp + conv_cache
+        conv_summaries.append(
+            {
+                "conversation_id": conv_id,
+                "surface": surface,
+                "first_date": conv_first,
+                "last_date": conv_last,
+                "turns": conv_turns,
+                "user_inputs": conv_user_inputs,
+                "input_tokens": conv_inp,
+                "cache_read_tokens": conv_cache,
+                "output_tokens": conv_out,
+                "new_tokens": conv_inp + conv_out,
+                "total_context_tokens": conv_inp + conv_cache + conv_out,
+                "cache_hit_pct": round(conv_cache / conv_in_total * 100.0, 1) if conv_in_total else 0.0,
+                "top_model": _pick_top_model(conv_models),
+            }
+        )
 
     if cache_dirty or (
         not surface_filter and len(updated_cache_files) != len(cached_files)
@@ -435,6 +632,19 @@ def collect_usage(
         )
     )
 
+    conv_summaries.sort(
+        key=lambda c: (
+            -c["new_tokens"],
+            -c["total_context_tokens"],
+            -c["turns"],
+            c["conversation_id"],
+        )
+    )
+    top_limit = max(top_conversations, 10)
+
+    total_turns = all_time["turns"]
+    sorted_tools = sorted(tools_counter.items(), key=lambda kv: (-kv[1], kv[0]))
+
     all_time_out = {
         "conversations_total": all_time["conversations_total"],
         "conversations_with_exact_tokens": all_time["conversations_with_exact_tokens"],
@@ -442,7 +652,7 @@ def collect_usage(
         "first_date": all_time["first_date"],
         "last_date": all_time["last_date"],
         "user_inputs": all_time["user_inputs"],
-        "turns": all_time["turns"],
+        "turns": total_turns,
         "input_tokens": all_time["input_tokens"],
         "cache_read_tokens": all_time["cache_read_tokens"],
         "output_tokens": all_time["output_tokens"],
@@ -456,7 +666,27 @@ def collect_usage(
         "by_model": dict(by_model_items),
     }
 
-    return {"all_time": all_time_out, "daily": daily_list}
+    activity_out = {
+        "thinking_turns": thinking_turns,
+        "thinking_pct_of_turns": round(thinking_turns / total_turns * 100.0, 1) if total_turns else 0.0,
+        "tool_calls_total": tool_calls_total,
+        "avg_tools_per_turn": round(tool_calls_total / total_turns, 2) if total_turns else 0.0,
+        "errors_total": errors_total,
+        "error_rate_pct": round(errors_total / total_turns * 100.0, 2) if total_turns else 0.0,
+        "top_tools": [{"name": name, "count": count} for name, count in sorted_tools[:15]],
+    }
+
+    return {
+        "all_time": all_time_out,
+        "daily": daily_list,
+        "top_conversations": conv_summaries[:top_limit],
+        "activity": activity_out,
+        "filters": {
+            "surface": surface_filter,
+            "since": since,
+            "until": until,
+        },
+    }
 
 
 def fetch_live_quota() -> tuple[dict[str, Any] | None, str | None]:
@@ -483,24 +713,510 @@ def fetch_live_quota() -> tuple[dict[str, Any] | None, str | None]:
         return None, f"Could not read `agy /usage`: {exc}"
 
 
+def compute_quota_analytics(
+    quota_data: dict[str, Any] | None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Compute burn pace, safe budget per unit, and exhaustion ETA for quota buckets."""
+    if not quota_data or not isinstance(quota_data.get("groups"), list):
+        return []
+
+    local_now = now if now is not None else datetime.now().astimezone()
+    results: list[dict[str, Any]] = []
+
+    for grp in quota_data["groups"]:
+        gname = grp.get("name", "Model Group")
+        for b in grp.get("buckets", []):
+            raw_frac = float(b.get("remaining_fraction", 0.0))
+            rem_frac = min(1.0, max(0.0, raw_frac))
+            used_frac = max(0.0, 1.0 - rem_frac)
+            window = str(b.get("window", ""))
+            reset_raw = b.get("reset_time")
+            reset_dt = parse_iso_local(reset_raw)
+            unit = "day" if window == "weekly" else "hr"
+            scale = 24.0 if window == "weekly" else 1.0
+
+            item: dict[str, Any] = {
+                "group": gname,
+                "bucket": b.get("name", ""),
+                "window": window,
+                "unit": unit,
+                "remaining_pct": round(rem_frac * 100.0, 1),
+                "used_pct": round(used_frac * 100.0, 1),
+                "reset_time": reset_raw,
+                "reset_display": format_reset_time(reset_raw),
+                "hours_until_reset": None,
+                "safe_budget_per_unit": None,
+                "pace_per_unit": None,
+                "eta_hours": None,
+                "status": "no_active_window",
+            }
+
+            if reset_dt is None or reset_dt.year <= 1970:
+                results.append(item)
+                continue
+
+            cmp_now = local_now
+            if reset_dt.tzinfo is not None and cmp_now.tzinfo is None:
+                cmp_now = cmp_now.astimezone()
+            elif reset_dt.tzinfo is None and cmp_now.tzinfo is not None:
+                cmp_now = cmp_now.replace(tzinfo=None)
+
+            hours_until_reset = max(0.0, (reset_dt - cmp_now).total_seconds() / 3600.0)
+            item["hours_until_reset"] = round(hours_until_reset, 2)
+            if hours_until_reset > 0:
+                item["safe_budget_per_unit"] = round(
+                    (rem_frac * 100.0) / (hours_until_reset / scale), 1
+                )
+
+            win_hours = QUOTA_WINDOW_HOURS.get(window)
+            elapsed_hours = (win_hours - hours_until_reset) if win_hours is not None else None
+
+            if rem_frac <= 0.0:
+                item["status"] = "exhausted"
+                item["eta_hours"] = 0.0
+            elif elapsed_hours is None or elapsed_hours < 0.25 or used_frac <= 0.001:
+                item["status"] = "warming_up"
+            else:
+                burn_per_hour = (used_frac * 100.0) / elapsed_hours
+                item["pace_per_unit"] = round(burn_per_hour * scale, 1)
+                eta_hours = (rem_frac * 100.0) / burn_per_hour
+                item["eta_hours"] = round(eta_hours, 2)
+                item["status"] = "tight" if eta_hours < hours_until_reset * 0.95 else "on_track"
+
+            results.append(item)
+
+    return results
+
+
+def _format_quota_pace_line(q: dict[str, Any]) -> str | None:
+    """Format a concise pace/budget/ETA summary string for a quota bucket."""
+    status = q["status"]
+    unit = q["unit"]
+    if status == "no_active_window":
+        return None
+    if status == "exhausted":
+        return "Exhausted (0.0% left until reset)"
+    if status == "warming_up":
+        if q["safe_budget_per_unit"] is not None:
+            return f"Warming up | Safe budget: {q['safe_budget_per_unit']:.1f}%/{unit}"
+        return "Warming up"
+    parts = [f"Pace: {q['pace_per_unit']:.1f}%/{unit}"]
+    if q["safe_budget_per_unit"] is not None:
+        parts.append(f"Safe budget: {q['safe_budget_per_unit']:.1f}%/{unit}")
+    if status == "tight" and q["eta_hours"] is not None:
+        parts.append(f"ETA: ~{format_duration(q['eta_hours'])} (tight)")
+    else:
+        parts.append("On track")
+    return " | ".join(parts)
+
+
+def load_pricing_table(
+    gemini_dir: Path,
+    pricing_file: str | None = None,
+) -> tuple[dict[str, dict[str, float]], str]:
+    """Load default USD/1M pricing and merge optional custom pricing overrides."""
+    table: dict[str, dict[str, float]] = {
+        k: dict(v) for k, v in DEFAULT_PRICING_PER_1M.items()
+    }
+    source_label = "built-in reference defaults"
+
+    override_path: Path | None = None
+    explicit = False
+    if pricing_file:
+        override_path = Path(pricing_file).expanduser()
+        explicit = True
+    else:
+        default_custom = get_pricing_path(gemini_dir)
+        if default_custom.is_file():
+            override_path = default_custom
+
+    if override_path is None:
+        return table, source_label
+
+    if not override_path.is_file():
+        raise ValueError(f"Pricing file not found: {override_path}")
+
+    try:
+        raw = json.loads(override_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not read pricing file {override_path}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"Pricing file {override_path} must contain a JSON object.")
+
+    for model_key, rates in raw.items():
+        if not isinstance(model_key, str) or not model_key.strip() or not isinstance(rates, dict):
+            if explicit:
+                raise ValueError(f"Invalid pricing entry for {model_key!r} in {override_path}.")
+            continue
+        if "input" not in rates or "output" not in rates:
+            if explicit:
+                raise ValueError(
+                    f"Pricing entry {model_key!r} in {override_path} requires 'input' and 'output'."
+                )
+            continue
+        try:
+            inp_rate = float(rates["input"])
+            out_rate = float(rates["output"])
+            cache_rate = float(rates.get("cache_read", inp_rate))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Non-numeric rate for {model_key!r} in {override_path}: {exc}"
+            ) from exc
+        table[model_key.strip().lower()] = {
+            "input": inp_rate,
+            "cache_read": cache_rate,
+            "output": out_rate,
+        }
+
+    source_label = f"built-in defaults + {override_path}"
+    return table, source_label
+
+
+def lookup_model_pricing(
+    model_name: str,
+    pricing_table: dict[str, dict[str, float]],
+) -> dict[str, float] | None:
+    """Match a model name against exact keys or longest prefix; return None if unpriced."""
+    clean = model_name.strip().lower()
+    if not clean or clean == "unspecified":
+        return None
+    if clean in pricing_table:
+        return pricing_table[clean]
+    best_prefix = ""
+    best_rates: dict[str, float] | None = None
+    for prefix, rates in pricing_table.items():
+        p_low = prefix.lower()
+        if clean.startswith(p_low) and len(p_low) > len(best_prefix):
+            best_prefix = p_low
+            best_rates = rates
+    return best_rates
+
+
+def estimate_costs(
+    by_model: dict[str, dict[str, int]],
+    pricing_table: dict[str, dict[str, float]],
+    source_label: str,
+) -> dict[str, Any]:
+    """Estimate API-equivalent USD cost and prompt-caching savings across models."""
+    priced_rows: list[dict[str, Any]] = []
+    unpriced_models: list[str] = []
+    total_actual = 0.0
+    total_no_cache = 0.0
+
+    for model_name, mdata in by_model.items():
+        rates = lookup_model_pricing(model_name, pricing_table)
+        if rates is None:
+            unpriced_models.append(model_name)
+            continue
+        inp = mdata["input_tokens"]
+        cache_r = mdata["cache_read_tokens"]
+        out = mdata["output_tokens"]
+
+        actual_usd = (
+            inp * rates["input"]
+            + cache_r * rates["cache_read"]
+            + out * rates["output"]
+        ) / 1_000_000.0
+        no_cache_usd = (
+            (inp + cache_r) * rates["input"]
+            + out * rates["output"]
+        ) / 1_000_000.0
+        savings_usd = no_cache_usd - actual_usd
+
+        total_actual += actual_usd
+        total_no_cache += no_cache_usd
+        priced_rows.append(
+            {
+                "model": model_name,
+                "actual_usd": round(actual_usd, 4),
+                "without_cache_usd": round(no_cache_usd, 4),
+                "cache_savings_usd": round(savings_usd, 4),
+            }
+        )
+
+    priced_rows.sort(key=lambda r: (-r["actual_usd"], r["model"]))
+    total_savings = total_no_cache - total_actual
+    savings_pct = (total_savings / total_no_cache * 100.0) if total_no_cache > 0 else 0.0
+
+    return {
+        "pricing_source": source_label,
+        "disclaimer": "Estimated API equivalent (approximate USD based on local rate table).",
+        "actual_usd": round(total_actual, 4),
+        "without_cache_usd": round(total_no_cache, 4),
+        "cache_savings_usd": round(total_savings, 4),
+        "cache_savings_pct": round(savings_pct, 1),
+        "models": priced_rows,
+        "unpriced_models": unpriced_models,
+    }
+
+
 def fmt_int(n: int) -> str:
     """Format an integer with thousands separators."""
     return f"{n:,}"
 
 
+def fmt_usd(amount: float) -> str:
+    """Format a USD dollar figure cleanly."""
+    return f"${amount:,.2f}"
+
+
+def filter_daily_rows(
+    daily: list[dict[str, Any]],
+    days_limit: int | None,
+) -> list[dict[str, Any]]:
+    """Return daily rows clipped to the trailing N days when days_limit > 0."""
+    if days_limit is not None and days_limit > 0:
+        cutoff = (datetime.now() - timedelta(days=days_limit - 1)).strftime("%Y-%m-%d")
+        return [d for d in daily if d["date"] == "unknown" or d["date"] >= cutoff]
+    return daily
+
+
+def _active_filter_summary(filters: dict[str, Any]) -> str | None:
+    parts = []
+    if filters.get("surface"):
+        parts.append(f"surface={filters['surface']}")
+    if filters.get("since"):
+        parts.append(f"since={filters['since']}")
+    if filters.get("until"):
+        parts.append(f"until={filters['until']}")
+    return ", ".join(parts) if parts else None
+
+
+def format_csv(report: dict[str, Any], days_limit: int | None) -> str:
+    """Render filtered daily rows as RFC-4180 CSV."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(
+        [
+            "date",
+            "conversations",
+            "turns",
+            "user_inputs",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "new_tokens",
+            "total_context_tokens",
+            "surfaces",
+        ]
+    )
+    for d in filter_daily_rows(report["daily"], days_limit):
+        writer.writerow(
+            [
+                d["date"],
+                d["conversations"],
+                d["turns"],
+                d["user_inputs"],
+                d["input_tokens"],
+                d["output_tokens"],
+                d["cache_read_tokens"],
+                d["new_tokens"],
+                d["total_context_tokens"],
+                ";".join(d["surfaces"]),
+            ]
+        )
+    return buf.getvalue().rstrip("\r\n")
+
+
+def format_markdown(
+    report: dict[str, Any],
+    days_limit: int | None,
+    quota_analytics: list[dict[str, Any]] | None = None,
+    quota_error: str | None = None,
+    show_by_model: bool = False,
+    top_n: int = 0,
+    show_activity: bool = False,
+    cost_estimate: dict[str, Any] | None = None,
+) -> str:
+    """Render token usage, optional breakdowns, and quota analytics as GitHub-flavored Markdown."""
+    at = report["all_time"]
+    total_in_all = at["input_tokens"] + at["cache_read_tokens"]
+    cache_pct = (at["cache_read_tokens"] / total_in_all * 100.0) if total_in_all else 0.0
+    lines: list[str] = ["## Antigravity Token Usage", ""]
+
+    filter_str = _active_filter_summary(report.get("filters", {}))
+    if filter_str:
+        lines.append(f"- **Filters:** `{filter_str}`")
+    lines.extend(
+        [
+            f"- **Span:** `{at['first_date'] or '-'}` -> `{at['last_date'] or '-'}`",
+            f"- **Conversations:** {at['conversations_total']} total ({at['conversations_with_exact_tokens']} exact, {at['conversations_legacy_no_tokens']} legacy)",
+            f"- **Activity:** {fmt_int(at['user_inputs'])} user prompts | {fmt_int(at['turns'])} model turns",
+            f"- **New Tokens:** {fmt_int(at['new_tokens'])} (Input: {fmt_int(at['input_tokens'])} + Output: {fmt_int(at['output_tokens'])})",
+            f"- **Cache Read:** {fmt_int(at['cache_read_tokens'])} ({cache_pct:.1f}% of total input context)",
+            f"- **Total Context:** {fmt_int(at['total_context_tokens'])}",
+        ]
+    )
+
+    if at["by_surface"]:
+        lines.extend(
+            [
+                "",
+                "### By Surface",
+                "",
+                "| Surface | Convs | Turns | New Tokens (I+O) | Cache Read |",
+                "| :--- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for surf, sdata in sorted(at["by_surface"].items()):
+            lines.append(
+                f"| `{surf}` | {sdata['conversations']} | {sdata['turns']} | "
+                f"{fmt_int(sdata['input_tokens'] + sdata['output_tokens'])} | "
+                f"{fmt_int(sdata['cache_read_tokens'])} |"
+            )
+
+    if show_by_model and at.get("by_model"):
+        lines.extend(
+            [
+                "",
+                "### By Model",
+                "",
+                "| Model | Convs | Turns | Input | Output | Cache Read | New Tokens (I+O) |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for mname, mdata in at["by_model"].items():
+            lines.append(
+                f"| `{mname}` | {mdata['conversations']} | {mdata['turns']} | "
+                f"{fmt_int(mdata['input_tokens'])} | {fmt_int(mdata['output_tokens'])} | "
+                f"{fmt_int(mdata['cache_read_tokens'])} | {fmt_int(mdata['new_tokens'])} |"
+            )
+
+    if top_n > 0 and report.get("top_conversations"):
+        rows = report["top_conversations"][:top_n]
+        lines.extend(
+            [
+                "",
+                f"### Top {len(rows)} Conversations",
+                "",
+                "| Conversation | Surface | Last Date | Turns | Cache Hit | Top Model | New Tokens (I+O) |",
+                "| :--- | :--- | :--- | ---: | ---: | :--- | ---: |",
+            ]
+        )
+        for c in rows:
+            lines.append(
+                f"| `{c['conversation_id'][:12]}` | `{c['surface']}` | {c['last_date'] or '-'} | "
+                f"{c['turns']} | {c['cache_hit_pct']:.1f}% | `{c['top_model']}` | {fmt_int(c['new_tokens'])} |"
+            )
+
+    if show_activity and report.get("activity"):
+        act = report["activity"]
+        lines.extend(
+            [
+                "",
+                "### Activity & Tool Calls",
+                "",
+                f"- **Thinking Turns:** {fmt_int(act['thinking_turns'])} ({act['thinking_pct_of_turns']:.1f}% of turns)",
+                f"- **Tool Calls:** {fmt_int(act['tool_calls_total'])} ({act['avg_tools_per_turn']:.2f}/turn)",
+                f"- **Errors:** {fmt_int(act['errors_total'])} ({act['error_rate_pct']:.2f}% of turns)",
+            ]
+        )
+        if act["top_tools"]:
+            top_str = ", ".join(f"`{t['name']}` ({fmt_int(t['count'])})" for t in act["top_tools"][:8])
+            lines.append(f"- **Top Tools:** {top_str}")
+
+    if cost_estimate is not None:
+        lines.extend(
+            [
+                "",
+                "### Estimated API Equivalent Cost (Approximate)",
+                "",
+                f"> {cost_estimate['disclaimer']} Source: `{cost_estimate['pricing_source']}`.",
+                "",
+                f"- **Estimated API Cost:** {fmt_usd(cost_estimate['actual_usd'])}",
+                f"- **Without Cache:** {fmt_usd(cost_estimate['without_cache_usd'])}",
+                f"- **Cache Savings:** {fmt_usd(cost_estimate['cache_savings_usd'])} ({cost_estimate['cache_savings_pct']:.1f}%)",
+            ]
+        )
+        if cost_estimate["models"]:
+            lines.extend(
+                [
+                    "",
+                    "| Model | Est. Cost | Without Cache | Cache Savings |",
+                    "| :--- | ---: | ---: | ---: |",
+                ]
+            )
+            for m in cost_estimate["models"]:
+                lines.append(
+                    f"| `{m['model']}` | {fmt_usd(m['actual_usd'])} | "
+                    f"{fmt_usd(m['without_cache_usd'])} | {fmt_usd(m['cache_savings_usd'])} |"
+                )
+        if cost_estimate["unpriced_models"]:
+            unpriced = ", ".join(f"`{m}`" for m in cost_estimate["unpriced_models"])
+            lines.append(f"\n- **Unpriced Models:** {unpriced}")
+
+    filtered = filter_daily_rows(report["daily"], days_limit)
+    lines.extend(
+        [
+            "",
+            f"### Daily Breakdown ({len(filtered)} days shown)",
+            "",
+            "| Date | Convs | Turns | Input | Output | Cache Read | New Tokens (I+O) |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for d in filtered:
+        if (
+            d["input_tokens"] == 0
+            and d["output_tokens"] == 0
+            and d["cache_read_tokens"] == 0
+            and d["turns"] > 0
+        ):
+            inp_s = out_s = cache_s = "legacy"
+            new_s = "(no logs)"
+        else:
+            inp_s = fmt_int(d["input_tokens"])
+            out_s = fmt_int(d["output_tokens"])
+            cache_s = fmt_int(d["cache_read_tokens"])
+            new_s = fmt_int(d["new_tokens"])
+        lines.append(
+            f"| {d['date']} | {d['conversations']} | {d['turns']} | "
+            f"{inp_s} | {out_s} | {cache_s} | {new_s} |"
+        )
+
+    if quota_analytics:
+        lines.extend(
+            [
+                "",
+                "### Live Quota Remaining (`agy /usage`)",
+                "",
+                "| Group | Bucket | Remaining | Resets | Pace & ETA |",
+                "| :--- | :--- | ---: | :--- | :--- |",
+            ]
+        )
+        for q in quota_analytics:
+            pace_s = _format_quota_pace_line(q) or "-"
+            lines.append(
+                f"| {q['group']} | {q['bucket']} | {q['remaining_pct']:.1f}% | "
+                f"{q['reset_display']} | {pace_s} |"
+            )
+    elif quota_error:
+        lines.extend(["", "### Live Quota Unavailable", "", quota_error])
+
+    return "\n".join(lines)
+
+
 def print_report(
     report: dict[str, Any],
     days_limit: int | None,
-    quota_data: dict[str, Any] | None,
+    quota_analytics: list[dict[str, Any]] | None = None,
     quota_error: str | None = None,
     show_by_model: bool = False,
+    top_n: int = 0,
+    show_activity: bool = False,
+    cost_estimate: dict[str, Any] | None = None,
 ) -> None:
-    """Render the human-readable token usage and quota report."""
+    """Render the human-readable token usage, cost, activity, and quota report."""
     at = report["all_time"]
     total_in_all = at["input_tokens"] + at["cache_read_tokens"]
     cache_pct = (at["cache_read_tokens"] / total_in_all * 100.0) if total_in_all else 0.0
 
     print("=== ANTIGRAVITY TOKEN USAGE (ALL-TIME & DAILY) ===")
+    filter_str = _active_filter_summary(report.get("filters", {}))
+    if filter_str:
+        print(f"Filters       : {filter_str}")
     print(f"Span          : {at['first_date'] or '-'} -> {at['last_date'] or '-'}")
     print(
         f"Conversations : {at['conversations_total']} total "
@@ -548,13 +1264,73 @@ def print_report(
                 f"{fmt_int(mdata['cache_read_tokens']):>12} | {fmt_int(mdata['new_tokens']):>12}"
             )
 
-    daily = report["daily"]
-    if days_limit is not None and days_limit > 0:
-        cutoff = (datetime.now() - timedelta(days=days_limit - 1)).strftime("%Y-%m-%d")
-        filtered = [d for d in daily if d["date"] == "unknown" or d["date"] >= cutoff]
-    else:
-        filtered = daily
+    if top_n > 0 and report.get("top_conversations"):
+        top_rows = report["top_conversations"][:top_n]
+        print(f"\n--- Top {len(top_rows)} Conversations ---")
+        model_w = max(14, min(28, max(len(c["top_model"]) for c in top_rows)))
+        t_header = (
+            f"{'Conversation':<12} | {'Surf':<4} | {'LastDate':<10} | "
+            f"{'Turn':>5} | {'Cache%':>6} | {'TopModel':<{model_w}} | {'NewTok(I+O)':>12}"
+        )
+        print(t_header)
+        print("-" * len(t_header))
+        for c in top_rows:
+            cid = c["conversation_id"][:12]
+            m_lbl = c["top_model"]
+            if len(m_lbl) > model_w:
+                m_lbl = m_lbl[: model_w - 3] + "..."
+            print(
+                f"{cid:<12} | {c['surface']:<4} | {c['last_date'] or '-':<10} | "
+                f"{c['turns']:>5} | {c['cache_hit_pct']:>5.1f}% | {m_lbl:<{model_w}} | "
+                f"{fmt_int(c['new_tokens']):>12}"
+            )
 
+    if show_activity and report.get("activity"):
+        act = report["activity"]
+        print("\n--- Activity & Tool Calls ---")
+        print(
+            f"  Thinking Turns : {fmt_int(act['thinking_turns'])} "
+            f"({act['thinking_pct_of_turns']:.1f}% of model turns)"
+        )
+        print(
+            f"  Tool Calls     : {fmt_int(act['tool_calls_total'])} "
+            f"({act['avg_tools_per_turn']:.2f} per turn)"
+        )
+        print(
+            f"  Errors         : {fmt_int(act['errors_total'])} "
+            f"({act['error_rate_pct']:.2f}% of model turns)"
+        )
+        if act["top_tools"]:
+            top_str = ", ".join(f"{t['name']} ({fmt_int(t['count'])})" for t in act["top_tools"][:8])
+            print(f"  Top Tools      : {top_str}")
+
+    if cost_estimate is not None:
+        print("\n--- Estimated API Equivalent Cost (approximate) ---")
+        print(f"  Note           : {cost_estimate['disclaimer']}")
+        print(f"  Pricing Source : {cost_estimate['pricing_source']}")
+        print(f"  Estimated Cost : {fmt_usd(cost_estimate['actual_usd'])}")
+        print(f"  Without Cache  : {fmt_usd(cost_estimate['without_cache_usd'])}")
+        print(
+            f"  Cache Savings  : {fmt_usd(cost_estimate['cache_savings_usd'])} "
+            f"({cost_estimate['cache_savings_pct']:.1f}%)"
+        )
+        if cost_estimate["models"]:
+            c_w = max(12, min(32, max(len(m["model"]) for m in cost_estimate["models"])))
+            c_header = (
+                f"  {'Model':<{c_w}} | {'EstCost':>9} | {'NoCache':>9} | {'Saved':>9}"
+            )
+            print(c_header)
+            print("  " + "-" * (len(c_header) - 2))
+            for m in cost_estimate["models"]:
+                mlbl = m["model"] if len(m["model"]) <= c_w else m["model"][: c_w - 3] + "..."
+                print(
+                    f"  {mlbl:<{c_w}} | {fmt_usd(m['actual_usd']):>9} | "
+                    f"{fmt_usd(m['without_cache_usd']):>9} | {fmt_usd(m['cache_savings_usd']):>9}"
+                )
+        if cost_estimate["unpriced_models"]:
+            print(f"  Unpriced       : {', '.join(cost_estimate['unpriced_models'])}")
+
+    filtered = filter_daily_rows(report["daily"], days_limit)
     print(f"\n--- Daily Breakdown ({len(filtered)} days shown) ---")
     header = (
         f"{'Date':<10} | {'Conv':>4} | {'Turn':>4} | "
@@ -582,17 +1358,16 @@ def print_report(
             f"{cache_s:>12} | {new_s:>12}"
         )
 
-    if quota_data and isinstance(quota_data.get("groups"), list):
+    if quota_analytics:
         print("\n--- Live Quota Remaining (via agy /usage) ---")
-        for grp in quota_data["groups"]:
-            gname = grp.get("name", "Model Group")
-            for b in grp.get("buckets", []):
-                rem = float(b.get("remaining_fraction", 0.0)) * 100.0
-                reset_str = format_reset_time(b.get("reset_time"))
-                print(
-                    f"  {gname:<21} | {b.get('name', ''):<26} | "
-                    f"{rem:5.1f}% left | resets {reset_str}"
-                )
+        for q in quota_analytics:
+            print(
+                f"  {q['group']:<21} | {q['bucket']:<26} | "
+                f"{q['remaining_pct']:5.1f}% left | resets {q['reset_display']}"
+            )
+            pace_line = _format_quota_pace_line(q)
+            if pace_line:
+                print(f"    {pace_line}")
     elif quota_error:
         print(f"\n--- Live Quota Unavailable ---\n  {quota_error}")
 
@@ -607,6 +1382,14 @@ def configure_stdio() -> None:
                 pass
 
 
+def _validate_iso_date(value: str, flag_name: str, parser: argparse.ArgumentParser) -> str:
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        parser.error(f"{flag_name} must be in YYYY-MM-DD format (got {value!r}).")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -616,8 +1399,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--days",
         type=int,
-        default=14,
-        help="Show last N days in daily table (0 for all days; default: 14).",
+        default=None,
+        help="Show last N days in daily table (0 for all days; default: 14, or all when --since/--until is set).",
     )
     parser.add_argument(
         "--all",
@@ -625,9 +1408,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show all recorded days (same as --days 0).",
     )
     parser.add_argument(
+        "--since",
+        default=None,
+        help="Filter metrics from YYYY-MM-DD (inclusive).",
+    )
+    parser.add_argument(
+        "--until",
+        default=None,
+        help="Filter metrics through YYYY-MM-DD (inclusive).",
+    )
+    parser.add_argument(
         "--quota",
         action="store_true",
-        help="Also query live remaining model quotas via `agy --print /usage`.",
+        help="Also query live remaining model quotas and burn pace via `agy --print /usage`.",
     )
     parser.add_argument(
         "--surface",
@@ -641,14 +1434,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show per-model token usage breakdown.",
     )
     parser.add_argument(
+        "--top-conversations",
+        nargs="?",
+        const=10,
+        type=int,
+        default=0,
+        metavar="N",
+        help="Show the top N heaviest conversations (default 10 when flag is passed).",
+    )
+    parser.add_argument(
+        "--activity",
+        action="store_true",
+        help="Show thinking turns, tool-call counts, and error rate summary.",
+    )
+    parser.add_argument(
+        "--cost",
+        action="store_true",
+        help="Show approximate API-equivalent USD cost and cache savings estimate.",
+    )
+    parser.add_argument(
+        "--pricing-file",
+        default=None,
+        help="Path to a custom JSON model pricing override file (USD per 1M tokens).",
+    )
+    parser.add_argument(
         "--refresh",
         action="store_true",
         help="Ignore local file cache and re-scan all transcripts.",
     )
     parser.add_argument(
+        "--format",
+        choices=("text", "json", "csv", "md"),
+        default=None,
+        help="Output format: text (default), json, csv, or md.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
-        help="Output machine-readable JSON.",
+        help="Output machine-readable JSON (shorthand for --format json).",
     )
     parser.add_argument(
         "--version",
@@ -664,28 +1487,94 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    days_limit = 0 if args.all else args.days
+    if args.days is not None and args.days < 0:
+        parser.error("--days must be >= 0.")
+    if args.top_conversations < 0:
+        parser.error("--top-conversations must be >= 0.")
+    if args.json and args.format is not None and args.format != "json":
+        parser.error("--json cannot be combined with --format " + args.format + ".")
+
+    since = _validate_iso_date(args.since, "--since", parser) if args.since else None
+    until = _validate_iso_date(args.until, "--until", parser) if args.until else None
+    if since and until and since > until:
+        parser.error("--since must be on or before --until.")
+
+    out_format = "json" if args.json else (args.format or "text")
+    if args.all:
+        days_limit = 0
+    elif args.days is not None:
+        days_limit = args.days
+    elif since or until:
+        days_limit = 0
+    else:
+        days_limit = 14
+
+    gemini_dir = get_gemini_dir()
+    pricing_table: dict[str, dict[str, float]] | None = None
+    pricing_source = ""
+    if args.cost or args.pricing_file:
+        try:
+            pricing_table, pricing_source = load_pricing_table(gemini_dir, args.pricing_file)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
     report = collect_usage(
-        get_gemini_dir(),
+        gemini_dir,
         refresh=args.refresh,
         surface_filter=args.surface,
+        since=since,
+        until=until,
+        top_conversations=args.top_conversations,
     )
-    quota_data, quota_error = fetch_live_quota() if args.quota else (None, None)
 
-    if args.json:
+    cost_estimate = (
+        estimate_costs(report["all_time"]["by_model"], pricing_table, pricing_source)
+        if pricing_table is not None and args.cost
+        else None
+    )
+
+    quota_data, quota_error = fetch_live_quota() if args.quota else (None, None)
+    quota_analytics = compute_quota_analytics(quota_data) if quota_data else None
+
+    if out_format == "json":
         out = dict(report)
+        if args.top_conversations > 0:
+            out["top_conversations"] = report["top_conversations"][: args.top_conversations]
+        if cost_estimate is not None:
+            out["cost_estimate"] = cost_estimate
         if quota_data is not None:
             out["live_quota"] = quota_data
+            if quota_analytics:
+                out["quota_analytics"] = quota_analytics
         elif quota_error is not None:
             out["quota_error"] = quota_error
         print(json.dumps(out, indent=2))
+    elif out_format == "csv":
+        print(format_csv(report, days_limit=days_limit))
+    elif out_format == "md":
+        print(
+            format_markdown(
+                report,
+                days_limit=days_limit,
+                quota_analytics=quota_analytics,
+                quota_error=quota_error,
+                show_by_model=args.by_model,
+                top_n=args.top_conversations,
+                show_activity=args.activity,
+                cost_estimate=cost_estimate,
+            )
+        )
     else:
         print_report(
             report,
             days_limit=days_limit,
-            quota_data=quota_data,
+            quota_analytics=quota_analytics,
             quota_error=quota_error,
             show_by_model=args.by_model,
+            top_n=args.top_conversations,
+            show_activity=args.activity,
+            cost_estimate=cost_estimate,
         )
     return 0
 

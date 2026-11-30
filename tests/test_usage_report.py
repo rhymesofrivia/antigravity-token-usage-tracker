@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -346,7 +350,7 @@ class UsageReportTests(unittest.TestCase):
         self.assertEqual(epoch_dt.year, 1970)
         self.assertEqual(usage_report.parse_local_date("2026-11-29T10:00:00.123456789Z")[:4], "2026")
 
-    def test_v1_cache_is_invalidated_and_rebuilt_as_v2(self) -> None:
+    def test_v2_cache_is_invalidated_and_rebuilt_as_v3(self) -> None:
         log = (
             self.gemini_dir
             / "antigravity"
@@ -371,8 +375,8 @@ class UsageReportTests(unittest.TestCase):
         cache_path = usage_report.get_cache_path(self.gemini_dir)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         st = log.stat()
-        stale_v1 = {
-            "version": 1,
+        stale_v2 = {
+            "version": 2,
             "files": {
                 str(log): {
                     "mtime_ns": st.st_mtime_ns,
@@ -382,11 +386,12 @@ class UsageReportTests(unittest.TestCase):
                         "first_date": "2026-11-29",
                         "last_date": "2026-11-29",
                         "daily": {},
+                        "by_model": {},
                     },
                 }
             },
         }
-        cache_path.write_text(json.dumps(stale_v1), encoding="utf-8")
+        cache_path.write_text(json.dumps(stale_v2), encoding="utf-8")
 
         report = usage_report.collect_usage(self.gemini_dir)
         self.assertEqual(report["all_time"]["new_tokens"], 100)
@@ -394,9 +399,343 @@ class UsageReportTests(unittest.TestCase):
         rebuilt = json.loads(cache_path.read_text(encoding="utf-8"))
         self.assertEqual(rebuilt["version"], usage_report.CACHE_VERSION)
 
-    def test_plugin_version_matches_script(self) -> None:
+    def test_since_until_filters_all_aggregates(self) -> None:
+        log1 = (
+            self.gemini_dir
+            / "antigravity"
+            / "brain"
+            / "conv-range-1"
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        log2 = (
+            self.gemini_dir
+            / "antigravity-cli"
+            / "brain"
+            / "conv-range-2"
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        write_jsonl(
+            log1,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-carbon-medium",
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "created_at": "2026-10-01T12:00:00Z",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 200,
+                    "cache_read_tokens": 400,
+                    "output_tokens": 50,
+                    "created_at": "2026-11-10T12:00:00Z",
+                    "thinking": "step reasoning",
+                    "tool_calls": [{"name": "read_file"}],
+                },
+            ],
+        )
+        write_jsonl(
+            log2,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "claude-sonnet-5-5-low",
+                    "input_tokens": 500,
+                    "output_tokens": 100,
+                    "created_at": "2026-11-25T12:00:00Z",
+                }
+            ],
+        )
+
+        report = usage_report.collect_usage(
+            self.gemini_dir,
+            since="2026-11-01",
+            until="2026-11-15",
+        )
+        at = report["all_time"]
+        self.assertEqual(at["conversations_total"], 1)
+        self.assertEqual(at["new_tokens"], 250)
+        self.assertEqual(list(at["by_model"].keys()), ["gemini-4-neon-high"])
+        self.assertEqual(list(at["by_surface"].keys()), ["app"])
+        self.assertEqual(len(report["daily"]), 1)
+        self.assertEqual(report["daily"][0]["date"], "2026-11-10")
+        self.assertEqual(len(report["top_conversations"]), 1)
+        self.assertEqual(report["activity"]["thinking_turns"], 1)
+        self.assertEqual(report["activity"]["tool_calls_total"], 1)
+
+        # CLI with --since/--until should show full selected range, not default 14 days
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_GEMINI_DIR": str(self.gemini_dir)}):
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf:
+                rc = usage_report.main(["--since", "2026-10-01", "--until", "2026-11-15"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("2026-10-01", out)
+        self.assertIn("2026-11-10", out)
+        self.assertNotIn("2026-11-25", out)
+
+    def test_top_conversations_ranking_and_cache_pct(self) -> None:
+        small = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-small" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        big = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-big" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_jsonl(
+            small,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-carbon-medium",
+                    "input_tokens": 100,
+                    "cache_read_tokens": 100,
+                    "output_tokens": 20,
+                    "created_at": "2026-11-28T10:00:00Z",
+                }
+            ],
+        )
+        write_jsonl(
+            big,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 9000,
+                    "output_tokens": 500,
+                    "created_at": "2026-11-29T10:00:00Z",
+                }
+            ],
+        )
+
+        report = usage_report.collect_usage(self.gemini_dir, top_conversations=1)
+        top = report["top_conversations"]
+        self.assertEqual(top[0]["conversation_id"], "conv-big")
+        self.assertEqual(top[0]["cache_hit_pct"], 90.0)
+        self.assertEqual(top[0]["top_model"], "gemini-4-neon-high")
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_GEMINI_DIR": str(self.gemini_dir)}):
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf:
+                rc = usage_report.main(["--all", "--top-conversations", "1"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("--- Top 1 Conversations ---", out)
+        self.assertIn("conv-big", out)
+        self.assertNotIn("conv-small", out)
+
+    def test_activity_tool_calls_thinking_and_errors(self) -> None:
+        log = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-act" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_jsonl(
+            log,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-29T10:00:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "thinking": "planning steps",
+                    "tool_calls": [{"name": "read_file"}, {"name": "run_command"}],
+                },
+                {
+                    "type": "ERROR_MESSAGE",
+                    "created_at": "2026-11-29T10:01:00Z",
+                    "error": "Tool timed out",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-29T10:02:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 80,
+                    "output_tokens": 10,
+                    "tool_calls": [{"name": "read_file"}],
+                },
+            ],
+        )
+
+        report = usage_report.collect_usage(self.gemini_dir)
+        act = report["activity"]
+        self.assertEqual(act["thinking_turns"], 1)
+        self.assertEqual(act["tool_calls_total"], 3)
+        self.assertEqual(act["errors_total"], 1)
+        self.assertEqual(act["top_tools"][0], {"name": "read_file", "count": 2})
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_GEMINI_DIR": str(self.gemini_dir)}):
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf:
+                rc = usage_report.main(["--all", "--activity"])
+        self.assertEqual(rc, 0)
+        self.assertIn("--- Activity & Tool Calls ---", buf.getvalue())
+        self.assertIn("read_file (2)", buf.getvalue())
+
+    def test_cost_estimation_defaults_custom_pricing_and_unpriced(self) -> None:
+        log = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-cost" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_jsonl(
+            log,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-29T10:00:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1_000_000,
+                    "cache_read_tokens": 2_000_000,
+                    "output_tokens": 500_000,
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-29T10:01:00Z",
+                    "model": "mystery-model-x",
+                    "input_tokens": 100_000,
+                    "output_tokens": 10_000,
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-29T10:02:00Z",
+                    "input_tokens": 50_000,
+                    "output_tokens": 5_000,
+                },
+            ],
+        )
+        report = usage_report.collect_usage(self.gemini_dir)
+        table, src = usage_report.load_pricing_table(self.gemini_dir)
+        est = usage_report.estimate_costs(report["all_time"]["by_model"], table, src)
+        # 1M*1.25 + 2M*0.3125 + 0.5M*10.0 = 1.25 + 0.625 + 5.0 = 6.875
+        # no cache: 3M*1.25 + 0.5M*10.0 = 3.75 + 5.0 = 8.75 -> savings = 1.875
+        self.assertAlmostEqual(est["actual_usd"], 6.875, places=4)
+        self.assertAlmostEqual(est["without_cache_usd"], 8.75, places=4)
+        self.assertAlmostEqual(est["cache_savings_usd"], 1.875, places=4)
+        self.assertIn("mystery-model-x", est["unpriced_models"])
+        self.assertIn("unspecified", est["unpriced_models"])
+
+        custom_pricing = Path(self._tmp.name) / "custom_pricing.json"
+        custom_pricing.write_text(
+            json.dumps({"mystery-model-x": {"input": 10.0, "cache_read": 1.0, "output": 20.0}}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_GEMINI_DIR": str(self.gemini_dir)}):
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf:
+                rc = usage_report.main(["--cost", "--pricing-file", str(custom_pricing), "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["cost_estimate"]["unpriced_models"], ["unspecified"])
+        # mystery-model-x: 0.1M*10 + 0.01M*20 = 1.20 -> total 6.875 + 1.2 = 8.075
+        self.assertAlmostEqual(parsed["cost_estimate"]["actual_usd"], 8.075, places=4)
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_GEMINI_DIR": str(self.gemini_dir)}):
+            with mock.patch("sys.stderr", new_callable=lambda: _CaptureIO()):
+                rc_err = usage_report.main(["--cost", "--pricing-file", str(Path(self._tmp.name) / "missing.json")])
+        self.assertEqual(rc_err, 2)
+
+    def test_quota_analytics_pace_safe_budget_and_eta(self) -> None:
+        now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+        quota_payload = {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 0.40,
+                            # 48h remaining out of 168h => 120h elapsed, 60% used => 12%/day pace, 80h ETA (>48h => on_track)
+                            "reset_time": (now + timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        {
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 0.20,
+                            # 3h remaining out of 5h => 2h elapsed, 80% used => 40%/hr pace, 0.5h ETA (<3h => tight)
+                            "reset_time": (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 1.0,
+                            "reset_time": "1970-01-01T00:00:00Z",
+                        },
+                        {
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 0.0,
+                            "reset_time": (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        {
+                            "name": "Warming Bucket",
+                            "window": "5h",
+                            "remaining_fraction": 0.99,
+                            "reset_time": (now + timedelta(hours=4, minutes=55)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                    ],
+                },
+            ]
+        }
+
+        analytics = usage_report.compute_quota_analytics(quota_payload, now=now)
+        by_key = {(q["group"], q["bucket"]): q for q in analytics}
+        self.assertEqual(by_key[("Gemini Models", "Weekly Limit Remaining")]["status"], "on_track")
+        self.assertAlmostEqual(by_key[("Gemini Models", "Weekly Limit Remaining")]["pace_per_unit"], 12.0, places=1)
+        self.assertEqual(by_key[("Gemini Models", "Five Hour Limit Remaining")]["status"], "tight")
+        self.assertAlmostEqual(by_key[("Gemini Models", "Five Hour Limit Remaining")]["eta_hours"], 0.5, places=2)
+        self.assertEqual(by_key[("Claude and GPT models", "Weekly Limit Remaining")]["status"], "no_active_window")
+        self.assertEqual(by_key[("Claude and GPT models", "Five Hour Limit Remaining")]["status"], "exhausted")
+        self.assertEqual(by_key[("Claude and GPT models", "Warming Bucket")]["status"], "warming_up")
+
+    def test_export_formats_csv_and_markdown(self) -> None:
+        log = (
+            self.gemini_dir / "antigravity" / "brain" / "conv-exp" / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_jsonl(
+            log,
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-29T10:00:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 400,
+                    "cache_read_tokens": 600,
+                    "output_tokens": 100,
+                }
+            ],
+        )
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_GEMINI_DIR": str(self.gemini_dir)}):
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_csv:
+                rc_csv = usage_report.main(["--all", "--format", "csv"])
+            with mock.patch("sys.stdout", new_callable=lambda: _CaptureIO()) as buf_md:
+                rc_md = usage_report.main(["--all", "--by-model", "--cost", "--format", "md"])
+        self.assertEqual(rc_csv, 0)
+        self.assertEqual(rc_md, 0)
+
+        rows = list(csv.DictReader(io.StringIO(buf_csv.getvalue())))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["date"], "2026-11-29")
+        self.assertEqual(rows[0]["new_tokens"], "500")
+
+        md = buf_md.getvalue()
+        self.assertIn("## Antigravity Token Usage", md)
+        self.assertIn("### By Model", md)
+        self.assertIn("### Estimated API Equivalent Cost", md)
+
+    def test_version_parity_manifest_script_pyproject(self) -> None:
         manifest = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.MULTILINE)
+        self.assertIsNotNone(m)
         self.assertEqual(manifest["version"], usage_report.__version__)
+        self.assertEqual(m.group(1), usage_report.__version__)
 
 
 class _CaptureIO:

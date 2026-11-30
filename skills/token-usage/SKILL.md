@@ -2,7 +2,8 @@
 name: token-usage
 description: >-
   Use this skill when the user asks to view their daily or all-time Antigravity
-  token usage, per-model breakdown, cache read stats, or live quota summary.
+  token usage, per-model breakdown, cache read stats, API-equivalent cost
+  estimate, top conversations, activity/tool stats, or live quota pace.
 ---
 
 # Antigravity Token Usage Tracker
@@ -10,14 +11,15 @@ description: >-
 Reads local `transcript.jsonl` (falling back to `transcript_full.jsonl` when
 needed) session logs across Antigravity 2.0, IDE, and `agy` CLI to report exact
 daily, all-time, and per-model `input_tokens`, `output_tokens`, and
-`cache_read_tokens`.
+`cache_read_tokens`, plus optional top conversations, activity/tool stats,
+approximate API-equivalent cost estimates, and live quota pace/ETA.
 
 ## Steps
 
-1. Run the local reporter script directly (add `--all` for full history,
-   `--by-model` for per-model breakdown, `--quota` to include live model quota
-   percentages, `--surface app|cli|ide` to filter by surface, or `--json` for
-   machine-readable output):
+1. Run the local reporter script directly with the flags matching the user's
+   question (`--all`, `--by-model`, `--top-conversations [N]`, `--cost`,
+   `--activity`, `--quota`, `--surface app|cli|ide`, `--since YYYY-MM-DD`,
+   `--until YYYY-MM-DD`, `--format text|json|csv|md`):
 
    - **If `agy-tokens` is on `PATH` (macOS / Linux / Windows):**
 
@@ -45,7 +47,6 @@ daily, all-time, and per-model `input_tokens`, `output_tokens`, and
        python "$env:USERPROFILE\.gemini\config\plugins\token-usage-tracker\scripts\usage_report.py" --all --by-model --quota
        ```
 
-2. Present the all-time summary, per-model breakdown (when requested), daily
-   table, and live quota buckets concisely. Remind the user that running
-   `agy-tokens` directly in a terminal prints the exact same report with **zero
-   LLM token usage**.
+2. Present the summary, requested breakdowns, and live quota pace concisely.
+   Remind the user that running `agy-tokens` directly in a terminal prints the
+   exact same report with **zero LLM token usage**.

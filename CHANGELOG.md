@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.3.0] - 2026-11-30
+
+### Added
+- **Live Quota Pace, Safe Budget & ETA (`--quota`):** Calculates consumption pace (`%/day` or `%/hr`), safe remaining budget until reset, and estimated time to exhaustion (`tight` vs `on_track`, plus `warming_up` and `exhausted` states) for `5h` and `weekly` quota buckets.
+- **Top Conversations (`--top-conversations [N]`):** Ranks the heaviest sessions by new tokens with surface, last date, turns, cache hit %, and dominant model.
+- **Hybrid API-Equivalent Cost & Cache Savings (`--cost`, `--pricing-file`):** Estimates approximate USD API cost and prompt-caching savings from `by_model` metrics using built-in reference defaults plus optional `~/.gemini/config/plugin_data/token-usage-tracker/pricing.json` (or `--pricing-file`) overrides, listing unmatched models separately as unpriced.
+- **Activity & Tool-Call Summary (`--activity`):** Reports thinking turns, total and per-turn tool calls, top 15 tools, and error rates.
+- **Date Range & Export Formats (`--since`, `--until`, `--format`):** Filters all metrics by inclusive `YYYY-MM-DD` bounds and supports `text`, `json`, `csv`, and `md` (Markdown) output formats.
+- **Python Packaging & README Preview:** Added `pyproject.toml` (`uvx` / `pipx` ready) and `assets/preview.svg`.
+
+### Changed
+- **Cache Schema (`CACHE_VERSION = 3`):** Stores per-day `by_model`, `thinking_turns`, `tool_calls_total`, `tools`, and `errors` so `--since`/`--until` filtering stays exact directly from cache; automatically rebuilds older `v1`/`v2` cache files.
+
 ## [1.2.0] - 2026-11-30
 
 ### Added

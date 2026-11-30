@@ -32,13 +32,13 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Validate plugin.json and version parity
-        run: python -c "import json, sys; sys.path.insert(0, 'scripts'); import usage_report; d=json.load(open('plugin.json', encoding='utf-8')); assert d['name']=='token-usage-tracker'; assert d['version']==usage_report.__version__"
+      - name: Validate plugin.json, pyproject.toml, and version parity
+        run: python -c "import json, pathlib, re, sys; sys.path.insert(0, 'scripts'); import usage_report; d=json.load(open('plugin.json', encoding='utf-8')); q=chr(34); m=re.search(r'(?m)^version\s*=\s*' + q + r'([^' + q + r']+)' + q, pathlib.Path('pyproject.toml').read_text(encoding='utf-8')); assert d['name']=='token-usage-tracker'; assert m is not None; assert d['version']==usage_report.__version__==m.group(1)"
 
       - name: Smoke test CLI
         run: |
           python scripts/usage_report.py --version
-          python -c "import os, subprocess, sys, tempfile; d=tempfile.mkdtemp(); env=dict(os.environ, ANTIGRAVITY_GEMINI_DIR=d); r=subprocess.run([sys.executable, 'scripts/usage_report.py', '--by-model', '--json'], env=env, check=True, capture_output=True, text=True); assert 'by_model' in r.stdout"
+          python -c "import os, subprocess, sys, tempfile; d=tempfile.mkdtemp(); env=dict(os.environ, ANTIGRAVITY_GEMINI_DIR=d); r1=subprocess.run([sys.executable, 'scripts/usage_report.py', '--by-model', '--cost', '--activity', '--top-conversations', '5', '--json'], env=env, check=True, capture_output=True, text=True); assert 'by_model' in r1.stdout; r2=subprocess.run([sys.executable, 'scripts/usage_report.py', '--by-model', '--cost', '--activity', '--top-conversations', '5', '--format', 'md'], env=env, check=True, capture_output=True, text=True); assert '## Antigravity Token Usage' in r2.stdout; r3=subprocess.run([sys.executable, 'scripts/usage_report.py', '--format', 'csv'], env=env, check=True, capture_output=True, text=True); assert 'date,conversations' in r3.stdout"
 
       - name: Check POSIX shell scripts syntax
         if: runner.os != 'Windows'
