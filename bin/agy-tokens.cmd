@@ -7,17 +7,17 @@ if not exist "%SCRIPT%" (
     exit /b 1
 )
 
-where python >nul 2>nul
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >nul 2>nul
 if %ERRORLEVEL%==0 (
     python "%SCRIPT%" %*
     exit /b %ERRORLEVEL%
 )
 
-where py >nul 2>nul
+py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >nul 2>nul
 if %ERRORLEVEL%==0 (
     py -3 "%SCRIPT%" %*
     exit /b %ERRORLEVEL%
 )
 
-echo Error: Python 3 is required to run agy-tokens. 1>&2
+echo Error: Python 3.8+ is required to run agy-tokens. 1>&2
 exit /b 1

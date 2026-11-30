@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Local Antigravity 2.0 & agy CLI daily/all-time token usage reporter.
 
-Reads local transcript_full.jsonl (or transcript.jsonl fallback) logs from
+Reads local transcript.jsonl (with transcript_full.jsonl fallback) logs from
 ~/.gemini/antigravity/brain, ~/.gemini/antigravity-cli/brain, and
-~/.gemini/antigravity-ide/brain, caches parsed per-file daily aggregates by
-(mtime_ns, size), and reports exact input, cache read, and output token counts
-without making any LLM API calls.
+~/.gemini/antigravity-ide/brain, caches parsed per-file daily & model aggregates
+by (mtime_ns, size), and reports exact input, cache read, and output token
+counts without making any LLM API calls.
 """
 
 from __future__ import annotations
@@ -16,14 +16,17 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 from typing import Any
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
+CACHE_VERSION = 2
 SURFACES = ("app", "cli", "ide")
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:\d{2}$|$)")
 
 
 def get_gemini_dir() -> Path:
@@ -46,15 +49,28 @@ def get_cache_path(gemini_dir: Path | None = None) -> Path:
     )
 
 
+def _normalize_iso_timestamp(iso_ts: str) -> str:
+    """Normalize Z/z suffixes and fractional seconds for Python 3.8-3.10 fromisoformat."""
+    s = iso_ts.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    return _ISO_FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), s)
+
+
 def parse_iso_local(iso_ts: str | None) -> datetime | None:
     """Parse an ISO-8601 timestamp string into the local timezone."""
     if not iso_ts:
         return None
     try:
-        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
-        return dt.astimezone()
+        dt = datetime.fromisoformat(_normalize_iso_timestamp(iso_ts))
     except ValueError:
         return None
+    if dt.year <= 1970:
+        return dt
+    try:
+        return dt.astimezone()
+    except (OSError, OverflowError, ValueError):
+        return dt
 
 
 def parse_local_date(iso_ts: str | None) -> str:
@@ -105,9 +121,17 @@ def discover_transcripts(
             log_dir = conv_dir / ".system_generated" / "logs"
             if not log_dir.is_dir():
                 continue
-            full_path = log_dir / "transcript_full.jsonl"
             compact_path = log_dir / "transcript.jsonl"
-            if full_path.is_file():
+            full_path = log_dir / "transcript_full.jsonl"
+            compact_nonempty = False
+            if compact_path.is_file():
+                try:
+                    compact_nonempty = compact_path.stat().st_size > 0
+                except OSError:
+                    compact_nonempty = False
+            if compact_nonempty:
+                results.append((surface, conv_dir.name, compact_path))
+            elif full_path.is_file():
                 results.append((surface, conv_dir.name, full_path))
             elif compact_path.is_file():
                 results.append((surface, conv_dir.name, compact_path))
@@ -115,8 +139,9 @@ def discover_transcripts(
 
 
 def parse_transcript_file(path: Path) -> dict[str, Any]:
-    """Parse one transcript JSONL into per-date token aggregates."""
+    """Parse one transcript JSONL into per-date and per-model token aggregates."""
     daily: dict[str, dict[str, int]] = {}
+    by_model: dict[str, dict[str, int]] = {}
     has_exact_tokens = False
     first_date: str | None = None
     last_date: str | None = None
@@ -159,36 +184,60 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
                 k in entry
                 for k in ("input_tokens", "output_tokens", "cache_read_tokens")
             )
-            if has_tok:
-                has_exact_tokens = True
+            if has_tok or step_type == "PLANNER_RESPONSE":
                 bucket["turns"] += 1
-                bucket["input_tokens"] += int(entry.get("input_tokens") or 0)
-                bucket["cache_read_tokens"] += int(
-                    entry.get("cache_read_tokens") or 0
+                raw_model = entry.get("model")
+                model_name = (
+                    raw_model.strip()
+                    if isinstance(raw_model, str) and raw_model.strip()
+                    else "unspecified"
                 )
-                bucket["output_tokens"] += int(entry.get("output_tokens") or 0)
-            elif step_type == "PLANNER_RESPONSE":
-                bucket["turns"] += 1
+                mb = by_model.setdefault(
+                    model_name,
+                    {
+                        "turns": 0,
+                        "input_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                    },
+                )
+                mb["turns"] += 1
+                if has_tok:
+                    has_exact_tokens = True
+                    inp = int(entry.get("input_tokens") or 0)
+                    cache_r = int(entry.get("cache_read_tokens") or 0)
+                    out = int(entry.get("output_tokens") or 0)
+                    bucket["input_tokens"] += inp
+                    bucket["cache_read_tokens"] += cache_r
+                    bucket["output_tokens"] += out
+                    mb["input_tokens"] += inp
+                    mb["cache_read_tokens"] += cache_r
+                    mb["output_tokens"] += out
 
     return {
         "has_exact_tokens": has_exact_tokens,
         "first_date": first_date,
         "last_date": last_date,
         "daily": daily,
+        "by_model": by_model,
     }
 
 
 def load_cache(cache_path: Path) -> dict[str, Any]:
     """Load cached per-file transcript summaries if valid."""
     if not cache_path.is_file():
-        return {"version": 1, "files": {}}
+        return {"version": CACHE_VERSION, "files": {}}
     try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+        if (
+            isinstance(data, dict)
+            and data.get("version") == CACHE_VERSION
+            and isinstance(data.get("files"), dict)
+        ):
             return data
     except (OSError, json.JSONDecodeError):
         pass
-    return {"version": 1, "files": {}}
+    return {"version": CACHE_VERSION, "files": {}}
 
 
 def save_cache(cache_path: Path, cache: dict[str, Any]) -> None:
@@ -211,7 +260,7 @@ def collect_usage(
     cache_path = get_cache_path(gemini_dir)
     # Only prune stale cache entries when scanning all surfaces; filtered runs
     # must preserve cached parses for other surfaces.
-    cache = {"version": 1, "files": {}} if refresh else load_cache(cache_path)
+    cache = {"version": CACHE_VERSION, "files": {}} if refresh else load_cache(cache_path)
     cached_files: dict[str, Any] = cache["files"]
     updated_cache_files: dict[str, Any] = (
         dict(cached_files) if surface_filter else {}
@@ -241,6 +290,15 @@ def collect_usage(
         "first_date": None,
         "last_date": None,
         "by_surface": defaultdict(
+            lambda: {
+                "conversations": 0,
+                "turns": 0,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+            }
+        ),
+        "by_model": defaultdict(
             lambda: {
                 "conversations": 0,
                 "turns": 0,
@@ -314,10 +372,18 @@ def collect_usage(
             surf_stat["cache_read_tokens"] += vals["cache_read_tokens"]
             surf_stat["output_tokens"] += vals["output_tokens"]
 
+        for model_name, mvals in parsed.get("by_model", {}).items():
+            mstat = all_time["by_model"][model_name]
+            mstat["conversations"] += 1
+            mstat["turns"] += mvals["turns"]
+            mstat["input_tokens"] += mvals["input_tokens"]
+            mstat["cache_read_tokens"] += mvals["cache_read_tokens"]
+            mstat["output_tokens"] += mvals["output_tokens"]
+
     if cache_dirty or (
         not surface_filter and len(updated_cache_files) != len(cached_files)
     ):
-        save_cache(cache_path, {"version": 1, "files": updated_cache_files})
+        save_cache(cache_path, {"version": CACHE_VERSION, "files": updated_cache_files})
 
     daily_list = []
     for day in sorted(daily_totals.keys(), reverse=True):
@@ -340,6 +406,35 @@ def collect_usage(
             }
         )
 
+    by_model_items: list[tuple[str, dict[str, int]]] = []
+    for model_name, mstat in all_time["by_model"].items():
+        inp = mstat["input_tokens"]
+        cache_r = mstat["cache_read_tokens"]
+        out = mstat["output_tokens"]
+        by_model_items.append(
+            (
+                model_name,
+                {
+                    "conversations": mstat["conversations"],
+                    "turns": mstat["turns"],
+                    "input_tokens": inp,
+                    "cache_read_tokens": cache_r,
+                    "output_tokens": out,
+                    "new_tokens": inp + out,
+                    "total_context_tokens": inp + cache_r + out,
+                },
+            )
+        )
+    by_model_items.sort(
+        key=lambda item: (
+            item[0] == "unspecified",
+            -item[1]["new_tokens"],
+            -item[1]["total_context_tokens"],
+            -item[1]["turns"],
+            item[0],
+        )
+    )
+
     all_time_out = {
         "conversations_total": all_time["conversations_total"],
         "conversations_with_exact_tokens": all_time["conversations_with_exact_tokens"],
@@ -358,6 +453,7 @@ def collect_usage(
             + all_time["output_tokens"]
         ),
         "by_surface": dict(all_time["by_surface"]),
+        "by_model": dict(by_model_items),
     }
 
     return {"all_time": all_time_out, "daily": daily_list}
@@ -397,6 +493,7 @@ def print_report(
     days_limit: int | None,
     quota_data: dict[str, Any] | None,
     quota_error: str | None = None,
+    show_by_model: bool = False,
 ) -> None:
     """Render the human-readable token usage and quota report."""
     at = report["all_time"]
@@ -432,6 +529,23 @@ def print_report(
                 f"turns: {sdata['turns']:>4} | "
                 f"new: {fmt_int(sdata['input_tokens'] + sdata['output_tokens']):>12} | "
                 f"cache: {fmt_int(sdata['cache_read_tokens']):>13}"
+            )
+
+    if show_by_model and at.get("by_model"):
+        print("\n--- By Model ---")
+        model_w = max(12, min(36, max(len(m) for m in at["by_model"])))
+        m_header = (
+            f"{'Model':<{model_w}} | {'Conv':>4} | {'Turn':>5} | "
+            f"{'Input':>11} | {'Output':>9} | {'CacheRead':>12} | {'NewTok(I+O)':>12}"
+        )
+        print(m_header)
+        print("-" * len(m_header))
+        for mname, mdata in at["by_model"].items():
+            label = mname if len(mname) <= model_w else mname[: model_w - 3] + "..."
+            print(
+                f"{label:<{model_w}} | {mdata['conversations']:>4} | {mdata['turns']:>5} | "
+                f"{fmt_int(mdata['input_tokens']):>11} | {fmt_int(mdata['output_tokens']):>9} | "
+                f"{fmt_int(mdata['cache_read_tokens']):>12} | {fmt_int(mdata['new_tokens']):>12}"
             )
 
     daily = report["daily"]
@@ -522,6 +636,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Filter usage to a single Antigravity surface (app, cli, or ide).",
     )
     parser.add_argument(
+        "--by-model",
+        action="store_true",
+        help="Show per-model token usage breakdown.",
+    )
+    parser.add_argument(
         "--refresh",
         action="store_true",
         help="Ignore local file cache and re-scan all transcripts.",
@@ -566,6 +685,7 @@ def main(argv: list[str] | None = None) -> int:
             days_limit=days_limit,
             quota_data=quota_data,
             quota_error=quota_error,
+            show_by_model=args.by_model,
         )
     return 0
 

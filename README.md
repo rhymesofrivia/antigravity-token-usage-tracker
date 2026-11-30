@@ -1,6 +1,7 @@
 # Antigravity Token Usage Tracker
 
 [![CI](https://github.com/rhymesofrivia/antigravity-token-usage-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/rhymesofrivia/antigravity-token-usage-tracker/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/rhymesofrivia/antigravity-token-usage-tracker)](https://github.com/rhymesofrivia/antigravity-token-usage-tracker/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A zero-dependency, privacy-preserving plugin and CLI tool for **Google Antigravity** (Desktop App, IDE, and `agy` CLI) that reports exact daily and all-time `input_tokens`, `cache_read_tokens`, and `output_tokens` directly from your local session transcripts — with **zero extra LLM token usage** when run from your terminal.
@@ -9,12 +10,13 @@ Works out of the box on **macOS**, **Linux**, and **Windows** (Python 3.8+, stan
 
 ## Features
 
-- **Exact Local Accounting:** Parses `transcript_full.jsonl` (and falls back to `transcript.jsonl`) across `antigravity`, `antigravity-cli`, and `antigravity-ide`.
-- **Fast Incremental Cache:** Caches parsed daily summaries by `(mtime_ns, size)` in `~/.gemini/config/plugin_data/token-usage-tracker/cache.json`.
+- **Exact & Fast Local Accounting:** Prefers compact `transcript.jsonl` (falling back to `transcript_full.jsonl`) across `antigravity`, `antigravity-cli`, and `antigravity-ide` for noticeably faster cold scans with identical token counts.
+- **Per-Model Breakdown (`--by-model`):** See conversation counts, turns, input, output, and cache-read tokens broken down by model (and included automatically in `--json` output).
+- **Fast Incremental Cache:** Caches parsed daily and per-model summaries by `(mtime_ns, size)` in `~/.gemini/config/plugin_data/token-usage-tracker/cache.json`.
 - **Zero-Token Terminal Command (`agy-tokens`):** Run reports anytime without spending LLM tokens.
 - **Live Quota Integration (`--quota`):** Optionally queries `agy --print /usage --output-format json` for remaining weekly and 5-hour quota buckets.
-- **Antigravity Slash Command (`/token-usage`):** Includes a cross-platform `SKILL.md` so you can also ask the agent directly inside Antigravity.
-- **Machine-Readable JSON (`--json`):** Pipe daily or all-time metrics into dashboards or scripts.
+- **Antigravity Slash Command (`/token-usage`):** Includes a directory-portable `SKILL.md` so you can also ask the agent directly inside Antigravity.
+- **Machine-Readable JSON (`--json`):** Pipe daily, surface, or model metrics into dashboards or scripts.
 
 ## Example Output
 
@@ -30,6 +32,13 @@ Total Context : 899,288,737
 --- By Surface ---
   app  | convs: 188 | turns: 11319 | new:  124,512,052 | cache:   774,761,903
   cli  | convs:   5 | turns:  370 | new:       14,782 | cache:             0
+
+--- By Model ---
+Model                        | Conv |  Turn |       Input |    Output |    CacheRead |  NewTok(I+O)
+---------------------------------------------------------------------------------------------------
+gemini-4-neon-high           |   18 |   531 |   6,120,410 |   142,300 |   41,850,120 |    6,262,710
+gemini-4-hydrogen-high       |   11 |   224 |   1,980,220 |    64,110 |   12,440,500 |    2,044,330
+...
 
 --- Daily Breakdown (14 days shown) ---
 Date       | Conv | Turn |      Input |    Output |    CacheRead |  NewTok(I+O)
@@ -84,17 +93,18 @@ Both installers:
 agy-tokens                   # Last 14 days + all-time summary
 agy-tokens --all             # Full all-time daily breakdown
 agy-tokens --days 30         # Last 30 days
+agy-tokens --by-model        # Include per-model token usage table
 agy-tokens --quota           # Include live remaining quota via `agy /usage`
 agy-tokens --surface app     # Filter by surface: app, cli, or ide
 agy-tokens --refresh         # Bypass cache and re-scan all transcripts
-agy-tokens --json            # Machine-readable JSON output
+agy-tokens --json            # Machine-readable JSON output (includes by_model)
 ```
 
 ### Inside Antigravity
 
 Invoke the skill directly with `/token-usage`, or ask:
 - *"Show my all-time and daily Antigravity token usage"*
-- *"Show my token usage for the last 30 days and current quota"*
+- *"Show my token usage by model for the last 30 days and current quota"*
 - *"Export my daily token usage report as JSON"*
 
 ## Privacy & Data Storage
