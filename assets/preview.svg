@@ -18,7 +18,7 @@
   <circle cx="30" cy="26" r="6" fill="#EF4444"/>
   <circle cx="50" cy="26" r="6" fill="#F59E0B"/>
   <circle cx="70" cy="26" r="6" fill="#10B981"/>
-  <text x="440" y="30" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">agy-tokens  —  Visual TUI Dashboard v1.5.0 (0 LLM tokens)</text>
+  <text x="440" y="30" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">agy-tokens  —  Visual TUI Dashboard v1.5.1 (0 LLM tokens)</text>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" xml:space="preserve">
     <rect x="24" y="56" width="112" height="22" rx="4" fill="#0EA5E9"/>

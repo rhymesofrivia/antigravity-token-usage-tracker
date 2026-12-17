@@ -8,7 +8,7 @@ A zero-dependency, privacy-preserving plugin and CLI tool for **Google Antigravi
 
 Works out of the box on **macOS**, **Linux**, and **Windows** (Python 3.8+, standard library only).
 
-![Antigravity Token Usage Tracker CLI preview](assets/preview.svg)
+![Antigravity Token Usage Tracker interactive TUI demo](assets/demo.gif)
 
 ## Features
 
