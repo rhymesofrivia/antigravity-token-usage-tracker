@@ -71,6 +71,10 @@ try {
         Copy-Item $LicensePath (Join-Path $PluginDir "LICENSE") -Force
     }
     Copy-Item (Join-Path $SrcDir "assets\logo.svg") (Join-Path $PluginDir "assets\logo.svg") -Force
+    $PreviewPath = Join-Path $SrcDir "assets\preview.svg"
+    if (Test-Path $PreviewPath) {
+        Copy-Item $PreviewPath (Join-Path $PluginDir "assets\preview.svg") -Force
+    }
     Copy-Item (Join-Path $SrcDir "skills\token-usage\SKILL.md") (Join-Path $PluginDir "skills\token-usage\SKILL.md") -Force
     Copy-Item (Join-Path $SrcDir "scripts\usage_report.py") (Join-Path $PluginDir "scripts\usage_report.py") -Force
 

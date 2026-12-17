@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.5.1] - 2026-12-17
+
+### Changed
+- **CI Matrix & Packaging:** Updated `.github/workflows/ci.yml` to test Python `3.10`, `3.12`, and `3.13` with an explicit `timeout-minutes: 15`, removed EOL Python 3.9 runners, and added the Python `3.14` classifier to `pyproject.toml`.
+- **Reference Pricing:** Updated built-in `claude-opus` reference rates in `DEFAULT_PRICING_PER_1M` to `$5.00` input / `$0.50` cache read / `$25.00` output per 1M tokens.
+
+### Fixed
+- **TUI Period-Switch Caching:** `run_tui` now caches the all-time heatmap dataset per surface instead of re-scanning transcripts twice on every `↑`/`↓` period switch.
+- **POSIX `PgUp`/`PgDn` Read Guard:** `_read_tui_key` now verifies `select.select()` readiness before reading the trailing character of `PgUp`/`PgDn` escape sequences so incomplete sequences cannot block.
+- **Markdown Cost Parity:** `format_markdown` now includes `Priced Span` and the unpriced new-token count (`unpriced_new_tokens`), matching the plain-text cost view.
+- **Installer Assets:** `install.sh` and `install.ps1` now also copy `assets/preview.svg` into the plugin directory when present.
+
 ## [1.5.0] - 2026-11-30
 
 ### Added

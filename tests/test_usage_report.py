@@ -1055,6 +1055,10 @@ class UsageReportTests(unittest.TestCase):
         self.assertIn("Priced Span    : 2026-11-22 -> 2026-11-22", rendered)
         self.assertIn("550.0K new tokens", rendered)
 
+        md = usage_report.format_markdown(report, days_limit=0, cost_estimate=est)
+        self.assertIn("**Priced Span:** `2026-11-22` -> `2026-11-22`", md)
+        self.assertIn("550.0K new tokens", md)
+
     def test_tui_periods_order_and_span_resolution(self) -> None:
         self.assertEqual(
             [lbl for lbl, _ in usage_report.TUI_PERIODS],
@@ -1066,6 +1070,23 @@ class UsageReportTests(unittest.TestCase):
         self.assertEqual(usage_report._period_to_since_until(7, today=ref), ("2026-11-24", "2026-11-30"))
         self.assertEqual(usage_report._period_to_since_until(14, today=ref), ("2026-11-17", "2026-11-30"))
         self.assertEqual(usage_report._period_to_since_until(30, today=ref), ("2026-11-01", "2026-11-30"))
+
+    def test_read_tui_key_pgup_does_not_block_on_incomplete_sequence(self) -> None:
+        fake_stdin = mock.MagicMock()
+        fake_stdin.fileno.return_value = 0
+        fake_stdin.read.side_effect = ["\x1b", "[", "5"]
+        fake_termios = mock.MagicMock()
+        fake_tty = mock.MagicMock()
+        with mock.patch.object(usage_report.os, "name", "posix"):
+            with mock.patch.dict(sys.modules, {"termios": fake_termios, "tty": fake_tty}):
+                with mock.patch("sys.stdin", fake_stdin):
+                    with mock.patch(
+                        "select.select",
+                        side_effect=[([0], [], []), ([0], [], []), ([], [], [])],
+                    ):
+                        key = usage_report._read_tui_key()
+        self.assertEqual(key, "PGUP")
+        self.assertEqual(fake_stdin.read.call_count, 3)
 
 
 class _CaptureIO:

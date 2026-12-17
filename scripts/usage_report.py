@@ -26,7 +26,7 @@ import subprocess
 import sys
 from typing import Any
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 CACHE_VERSION = 4
 SURFACES = ("app", "cli", "ide")
@@ -74,7 +74,7 @@ DEFAULT_PRICING_PER_1M: dict[str, dict[str, float]] = {
     "gemini-3": {"input": 0.30, "cache_read": 0.075, "output": 2.50},
     "gemini-2.5-pro": {"input": 1.25, "cache_read": 0.3125, "output": 10.0},
     "gemini-2.5-flash": {"input": 0.15, "cache_read": 0.0375, "output": 0.60},
-    "claude-opus": {"input": 15.0, "cache_read": 1.50, "output": 75.0},
+    "claude-opus": {"input": 5.0, "cache_read": 0.50, "output": 25.0},
     "claude-sonnet": {"input": 3.0, "cache_read": 0.30, "output": 15.0},
     "claude-haiku": {"input": 0.80, "cache_read": 0.08, "output": 4.0},
     "gpt-oss": {"input": 0.15, "cache_read": 0.075, "output": 0.60},
@@ -1310,6 +1310,14 @@ def format_markdown(
                 "",
                 f"> {cost_estimate['disclaimer']} Source: `{cost_estimate['pricing_source']}`.",
                 "",
+            ]
+        )
+        if cost_estimate.get("priced_first_date"):
+            lines.append(
+                f"- **Priced Span:** `{cost_estimate['priced_first_date']}` -> `{cost_estimate['priced_last_date']}`"
+            )
+        lines.extend(
+            [
                 f"- **Estimated API Cost:** {fmt_usd(cost_estimate['actual_usd'])}",
                 f"- **Without Cache:** {fmt_usd(cost_estimate['without_cache_usd'])}",
                 f"- **Cache Savings:** {fmt_usd(cost_estimate['cache_savings_usd'])} ({cost_estimate['cache_savings_pct']:.1f}%)",
@@ -1330,7 +1338,9 @@ def format_markdown(
                 )
         if cost_estimate["unpriced_models"]:
             unpriced = ", ".join(f"`{m}`" for m in cost_estimate["unpriced_models"])
-            lines.append(f"\n- **Unpriced Models:** {unpriced}")
+            unpriced_tok = cost_estimate.get("unpriced_new_tokens", 0)
+            tok_note = f" ({fmt_compact(unpriced_tok)} new tokens)" if unpriced_tok > 0 else ""
+            lines.append(f"\n- **Unpriced Models:** {unpriced}{tok_note}")
 
     filtered = filter_daily_rows(report["daily"], days_limit)
     lines.extend(
@@ -1807,8 +1817,9 @@ def _read_tui_key() -> str:
                     return ""
                 seq2 = sys.stdin.read(1)
                 if seq2 in ("5", "6"):
-                    select.select([fd], [], [], 0.03)
-                    sys.stdin.read(1)
+                    rlist3, _, _ = select.select([fd], [], [], 0.03)
+                    if rlist3:
+                        sys.stdin.read(1)
                     return "PGUP" if seq2 == "5" else "PGDN"
                 return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}.get(seq2, "")
             return ""
@@ -2185,6 +2196,9 @@ def run_tui(
     custom_until = until
     surface_cycle: list[str | None] = [None, *SURFACES]
     surface_filter = initial_surface
+    cached_full_rep: dict[str, Any] | None = None
+    cached_full_surface: str | None = None
+    has_cached_full = False
 
     def active_period_bounds() -> tuple[str, int, str | None, str | None]:
         if period_idx is None:
@@ -2194,15 +2208,21 @@ def run_tui(
         return lbl, dval, p_since, p_until
 
     def load_data(force_refresh: bool) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+        nonlocal cached_full_rep, cached_full_surface, has_cached_full
         _, _, p_since, p_until = active_period_bounds()
-        full_rep = collect_usage(
-            gemini_dir,
-            refresh=force_refresh,
-            surface_filter=surface_filter,
-            since=None,
-            until=None,
-            top_conversations=20,
-        )
+        if force_refresh or not has_cached_full or cached_full_surface != surface_filter:
+            cached_full_rep = collect_usage(
+                gemini_dir,
+                refresh=force_refresh,
+                surface_filter=surface_filter,
+                since=None,
+                until=None,
+                top_conversations=20,
+            )
+            cached_full_surface = surface_filter
+            has_cached_full = True
+        assert cached_full_rep is not None
+        full_rep = cached_full_rep
         if p_since is None and p_until is None:
             rep = full_rep
         else:
